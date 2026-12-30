@@ -422,20 +422,24 @@ Half of the requests wait 20 s for the store. The figures are the middle of 2 ru
 | | Memory | not run | 35 MB | 419 MB with 12,000 workers, 137 MB with 3,070 (1 run) |
 | | Processor time for each answer | not run | 1.65 ms | 1.30 ms |
 
-- **Code:** `outside.blood` with 83 lines makes calls for anyone, and `pages.blood` with about 155 has the pages and the
+- **Code:** `outside.blood` with 83 lines makes calls for anyone, and `pages.blood` with about 165 has the pages and the
   start of the server. The waiting version has a function of 8 lines for the call and one line that uses it.
 - **Errors:** the status 200 goes out before the wait. If the store fails, the reply is cut off. The waiting version
   answers 503.
 - **Limits:** a call for a client that has left goes on until the store answers. Each wake makes the server look at all
   pages that wait. There are places for 20,000 pages. Only one slow call for each page was tested.
 - **Checks:** `compare/split_checks.py` tests a store that fails, stops halfway, answers in pieces or is not there, and
-  300 clients that leave. All 12 checks pass in release, AddressSanitizer and ThreadSanitizer builds. The runs were
-  made just before a correction for the case that all 20,000 places are taken.
-- **Known fault:** a page can stay in the list of promised replies after its client has left. With four copies of the
-  script at once, 14 of 16 runs ended with 2 to 5 such pages of 300. From reading the code, this happens when the client leaves while the worker still
-  makes the short calls: the worker adds the page after the server has closed the request, and nothing removes it.
-- **Not explained:** the check with 200 pages at once failed in 3 of 5 runs in a row, and the script did not show which
-  replies differed. It then passed in 29 runs of the script, 16 of them with four copies at once. The script now prints the replies that differ.
+  300 clients that leave at three different times. All 14 checks pass in release, AddressSanitizer and ThreadSanitizer
+  builds, and in 12 runs with four copies at once.
+- **A fault that was corrected:** the worker used to add a page to the list of promised replies. If the client left during
+  the short calls, `http` reported the close first and then dropped the worker's result without a call, so the page
+  stayed in the list. In a test made for this, all 300 pages stayed, and the store was called for each. Now the first
+  `pull` adds the page and starts the store call, which `http` makes only for a client that is still there. What a page
+  needs from its worker must fit in the 8 bytes of a `FlightId`. The figures above were measured before this. In two short
+  runs of each at 200 a second, delays, memory and processor time were about the same.
+- **A limit of macOS:** only 128 connections can wait to be accepted, whatever number `listen` asks for, and the rest are
+  reset. The check with 200 pages at once therefore failed in some runs, because its stand-in store accepted too late. The
+  script now starts 100 at a time.
 
 ### A chat server
 
