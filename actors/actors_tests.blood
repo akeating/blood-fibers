@@ -1,0 +1,160 @@
+namespace act
+
+test "each message is handled once, and one sender's messages in order" {
+    provide { std.tasks.PoolTasks } {
+        let h = new<Vec<u64>, u64, ()>(50, 16, { _ => [] })
+        let _ = run(h, 4, { _, _, mut seen, move m => seen.push(m) }, { a, _ => for k in 0u64..5000 { send(a, k % 50, k) } })
+        end(move h, { who, move seen =>
+            assert seen.len() == 100
+            for k in 0u64..100 { assert seen[k] == k * 50 + who }
+        })
+    }
+}
+
+fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = try { std.tasks.sleep(std.time.millis(ms))? } }
+
+test "an actor that waits partway through a message keeps its state to itself" {
+    provide { std.tasks.PoolTasks } {
+        let h = new<u64, u64, ()>(8, 32, { _ => 0 })
+        let _ = run(h, 4, { _, _, mut n, move m => { let before = n; pause(1); n = before + m } }, { a, _ => for k in 0u64..160 { send(a, k % 8, 1) } })
+        end(move h, { _, move n => assert n == 20 })
+    }
+}
+
+test "more tasks start when actors wait for one" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let h = new<u64, u64, ()>(100, 100, { _ => 0 })
+        let t = std.sys.Clock.now()
+        let tasks = run(h, 2, { _, _, mut n, move m => { pause(100); n = n + m } }, { a, _ => for k in 0u64..100 { send(a, k, 1) } })
+        let ms = (std.sys.Clock.now() - t) / 1000000
+        assert tasks > 50 && tasks <= 100
+        assert ms < 1500
+        end(move h, { _, move n => assert n == 1 })
+    }
+}
+
+test "a busy actor lets others have their turn" {
+    provide { std.tasks.PoolTasks } {
+        let h = new<u64, u64, ()>(2, 1, { _ => 0 })
+        let seen = std.sync.Atomic.new(0u64)
+        let at = std.sync.Atomic.new(0u64)
+        let _ = run(h, 1, { _, me, mut n, move m => { n = n + m; if me.who == 0 { add(seen, 1) } else { add(at, value(seen)) } } },
+            { a, _ => { for _ in 0u64..100000 { send(a, 0, 1) }; send(a, 1, 1); for _ in 0u64..100000 { send(a, 0, 1) } } })
+        assert value(at) < 200000 - TURN
+        end(move h, { who, move n => assert n == (if who == 0 { 200000 } else { 1 }) })
+    }
+}
+
+test "actors send to each other" {
+    provide { std.tasks.PoolTasks } {
+        let h = new<u64, u64, ()>(1000, 4, { _ => 0 })
+        let _ = run(h, 4, { a, me, mut n, move left => { n = n + 1; if left > 0 { send(a, (me.who + 1) % 1000, left - 1) } } },
+            { a, _ => for k in 0u64..10 { send(a, k * 100, 9999) } })
+        let total = 0u64
+        end(move h, { _, move n => { total = total + n } })
+        assert total == 100000
+    }
+}
+
+enum Ask { Get { to: Ticket }, Sum { of: u64, to: Ticket }, Never { to: Ticket } }
+
+const SOON: u64 = 5000000000
+
+test "an actor asks another one and uses the answer" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let h = new<u64, Ask, u64>(100, 20, { i => i * 10 })
+        let wrong = std.sync.Atomic.new(0u64)
+        let _ = run(h, 4, { a, me, mut n, move m => match m {
+            .Get { to } => answer(a, to, n),
+            .Sum { of, to } => { let other = ask(a, me, of, SOON, { move t => .Get { to: t } }) catch { _ => 1 }; answer(a, to, n + other) },
+            .Never { .. } => (),
+        } }, { a, me => for k in 0u64..99 {
+            let got = ask(a, me, k, SOON, { move t => .Sum { of: k + 1, to: t } }) catch { _ => 0 }
+            if got != k * 20 + 10 { add(wrong, 1) }
+        } })
+        assert value(wrong) == 0
+        end(move h, { _, move _ => () })
+    }
+}
+
+test "a question that no one answers ends when the time is over, and its late answer goes to no one" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let h = new<Vec<Ticket>, Ask, u64>(2, 4, { _ => [] })
+        let results = std.sync.Atomic.new(0u64)
+        let _ = run(h, 2, { a, _, mut kept, move m => match m {
+            .Never { to } => kept.push(to),
+            .Get { to } => { for t in kept { answer(a, t, 7) }; answer(a, to, 1) },
+            .Sum { .. } => (),
+        } }, { a, me => {
+            let first = ask(a, me, 0, 20000000, { move t => .Never { to: t } }) catch { NoAnswer.Late => 100, NoAnswer.Circle => 0 }
+            let second = ask(a, me, 0, SOON, { move t => .Get { to: t } }) catch { _ => 0 }
+            add(results, first + second)
+        } })
+        assert value(results) == 101
+        end(move h, { _, move _ => () })
+    }
+}
+
+test "actors that ask each other in a circle get an error at once, and nobody else does" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let h = new<u64, Ask, u64>(30, 40, { _ => 1 })
+        let circles = std.sync.Atomic.new(0u64)
+        let late = std.sync.Atomic.new(0u64)
+        let started = std.sys.Clock.now()
+        // Ten groups of three: each member asks the next one for its sum, which asks the next one in turn.
+        let _ = run(h, 8, { a, me, mut n, move m => {
+            let after = me.who / 3 * 3 + (me.who + 1) % 3
+            match m {
+                .Sum { of, to } => {
+                    let other = if of == 0 { 0 } else { ask(a, me, after, SOON, { move t => .Sum { of: of - 1, to: t } }) catch { NoAnswer.Circle => { add(circles, 1); 0 }, NoAnswer.Late => { add(late, 1); 0 } } }
+                    answer(a, to, n + other)
+                },
+                _ => (),
+            }
+        } }, { a, me => {
+            // Two hops visit each member once, so there is no circle. Three hops come back to the first.
+            for g in 0u64..10 { let got = ask(a, me, g * 3, SOON, { move t => .Sum { of: 2, to: t } }) catch { _ => 0 }; if got != 3 { add(late, 1000) } }
+            if value(circles) != 0 { add(late, 1000000) }
+            for g in 0u64..10 { let got = ask(a, me, g * 3, SOON, { move t => .Sum { of: 3, to: t } }) catch { _ => 0 }; if got != 3 { add(late, 1000) } }
+        } })
+        assert value(circles) == 10
+        assert value(late) == 0
+        assert std.sys.Clock.now() - started < SOON
+        end(move h, { _, move _ => () })
+    }
+}
+
+test "actors that start to ask each other at the same moment never wait forever" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let h = new<u64, Ask, u64>(2, 8, { _ => 0 })
+        let circles = std.sync.Atomic.new(0u64)
+        let late = std.sync.Atomic.new(0u64)
+        let _ = run(h, 4, { a, me, mut n, move m => match m {
+            .Get { to } => answer(a, to, 1),
+            .Sum { of, .. } => { n = n + (ask(a, me, of, SOON, { move t => .Get { to: t } }) catch { NoAnswer.Circle => { add(circles, 1); 1 }, NoAnswer.Late => { add(late, 1); 0 } }) },
+            .Never { .. } => (),
+        } }, { a, _ => for _ in 0u64..5000 {
+            send(a, 0, .Sum { of: 1, to: Ticket { who: NOBODY, task: 8, number: 0 } })
+            send(a, 1, .Sum { of: 0, to: Ticket { who: NOBODY, task: 8, number: 0 } })
+        } })
+        assert value(late) == 0
+        end(move h, { _, move n => assert n == 5000 })
+    }
+}
+
+test "after an answer the two actors can ask each other the other way round" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let h = new<u64, Ask, u64>(2, 4, { i => i + 1 })
+        let wrong = std.sync.Atomic.new(0u64)
+        let _ = run(h, 4, { a, me, mut n, move m => match m {
+            .Get { to } => answer(a, to, n),
+            .Sum { of, to } => { let other = ask(a, me, of, SOON, { move t => .Get { to: t } }) catch { _ => 100 }; answer(a, to, n + other) },
+            .Never { .. } => (),
+        } }, { a, me => for k in 0u64..100 {
+            let got = ask(a, me, k % 2, SOON, { move t => .Sum { of: 1 - k % 2, to: t } }) catch { _ => 0 }
+            if got != 3 { add(wrong, 1) }
+        } })
+        assert value(wrong) == 0
+        end(move h, { _, move _ => () })
+    }
+}

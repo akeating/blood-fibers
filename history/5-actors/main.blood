@@ -1,0 +1,211 @@
+/// A small Erlang-style system: actors with mailboxes, time slices and a supervisor.
+namespace fibers5
+
+@repr(C)
+@derive(Copy)
+pub struct Msg {
+    pub kind: u32,
+    pub from: u32,
+    /// Copied from a request to its reply, so that a late reply is not taken for a newer one.
+    pub tag: u64,
+    pub value: u64,
+}
+
+extern service Act {
+    fn spawn(kind: u32, arg: u64, watcher: u32) -> u32 = "act_spawn";
+    fn run() = "act_run";
+    fn me() -> u32 = "act_self";
+    fn check() = "act_check";
+    fn send(to: u32, m: Msg) = "act_send";
+    fn receive(ms: u64, mut m: Msg) -> u32 = "act_receive";
+    fn set_name(name: u32, id: u32) = "act_set_name";
+    fn find(name: u32) -> u32 = "act_find";
+    /// Milliseconds since `run` started.
+    fn ms() -> u64 = "act_ms";
+    fn note(text: [u8], value: u64) = "act_note";
+}
+
+const NOBODY: u32 = 4294967295
+const COUNTER_NAME: u32 = 1
+
+// Messages. EXIT is sent by the scheduler when a watched actor ends; its value is 0 for a normal end.
+const EXIT: u32 = 0
+const ADD: u32 = 1
+const GET: u32 = 2
+const REPLY: u32 = 3
+const BREAK: u32 = 4
+const STOP: u32 = 5
+const TOKEN: u32 = 6
+
+// Actors.
+const SUPERVISOR: u32 = 0
+const COUNTER: u32 = 1
+const CLIENT: u32 = 2
+const FLAKY: u32 = 3
+const BUSY: u32 = 4
+const PINGER: u32 = 5
+const PONGER: u32 = 6
+const RING_START: u32 = 7
+const RING_NODE: u32 = 8
+const TRAP: u32 = 9
+
+@derive(Copy, Show)
+struct Crash { reason: u64 }
+
+priv fn next() -> Msg needs { Act } {
+    let m = Msg { kind: 0, from: 0, tag: 0, value: 0 }
+    let _ = Act.receive(0, mut m)
+    m
+}
+
+priv fn tell(to: u32, kind: u32, value: u64) needs { Act } {
+    Act.send(to, Msg { kind, from: Act.me(), tag: 0, value })
+}
+
+/// Fails on BREAK, which loses `total`: a restarted counter begins at 0.
+fn counter() needs { Act } fails { Crash } {
+    let total: u64 = 0
+    while true {
+        let m = next()
+        if m.kind == ADD { total = total + m.value }
+        if m.kind == GET { Act.send(m.from, Msg { kind: REPLY, from: Act.me(), tag: m.tag, value: total }) }
+        if m.kind == BREAK { fail Crash { reason: m.value } }
+        if m.kind == STOP { return }
+    }
+}
+
+/// Keeps one actor running. Gives up after 3 restarts.
+fn supervisor(child: u32) needs { Act } fails { Crash } {
+    let restarts: u64 = 0
+    while true {
+        Act.set_name(COUNTER_NAME, Act.spawn(child, 0, Act.me()))
+        let m = next()
+        while m.kind != EXIT { m = next() }
+        if m.value == 0 { Act.note("supervisor: child ended normally, restarts used", restarts); return }
+        if restarts == 3 { Act.note("supervisor: giving up, restarts used", restarts); fail Crash { reason: 1 } }
+        restarts = restarts + 1
+        Act.note("supervisor: child failed, restart number", restarts)
+    }
+}
+
+/// Asks the counter for its total. Tries again if the counter was down when the request arrived.
+fn ask_total(mut tag: u64) -> u64 needs { Act } {
+    let m = Msg { kind: 0, from: 0, tag: 0, value: 0 }
+    while true {
+        tag = tag + 1
+        Act.send(Act.find(COUNTER_NAME), Msg { kind: GET, from: Act.me(), tag, value: 0 })
+        while Act.receive(20, mut m) != 0 { if m.kind == REPLY && m.tag == tag { return m.value } }
+    }
+    0
+}
+
+fn client() needs { Act } {
+    let tag: u64 = 0
+    // Messages sent before the counter exists would be dropped, so wait until it answers.
+    let _ = ask_total(mut tag)
+    for _ in 0..5 { tell(Act.find(COUNTER_NAME), ADD, 10) }
+    Act.note("client: total after adding 10 five times", ask_total(mut tag))
+    tell(Act.find(COUNTER_NAME), BREAK, 7)
+    Act.note("client: total after the counter failed", ask_total(mut tag))
+    tell(Act.find(COUNTER_NAME), ADD, 7)
+    Act.note("client: total after adding 7", ask_total(mut tag))
+    tell(Act.find(COUNTER_NAME), STOP, 0)
+}
+
+/// A long calculation. Checks its time slice once per block of 256 steps if `polite` is not 0.
+fn busy(polite: u64) needs { Act } {
+    let x = 1.0
+    for _ in 0..60000 {
+        for i in 0..256 { x = std.f64.sin(x + i.to_f64()) }
+        if polite != 0 { Act.check() }
+    }
+    let _ = x.black_box()
+    Act.note("calculation finished, ms after the start:", Act.ms())
+}
+
+fn pinger(ponger: u32) needs { Act } {
+    for i in 0..10 {
+        tell(ponger, GET, 0)
+        let _ = next()
+        if i == 0 { Act.note("first reply, ms after the start:", Act.ms()) }
+    }
+    tell(ponger, STOP, 0)
+}
+
+fn ponger() needs { Act } {
+    while true {
+        let m = next()
+        if m.kind == STOP { return }
+        tell(m.from, REPLY, 0)
+    }
+}
+
+const RING: u32 = 10000
+
+/// Starts RING actors and passes a token around them 10 times.
+fn ring_start() needs { Act } {
+    let me = Act.me()
+    let first: u32 = 0
+    for i in 0..RING {
+        let id = Act.spawn(RING_NODE, me.to_u64(), NOBODY)
+        if i == 0 { first = id }
+    }
+    let t = std.perf.now_ns()
+    let hops: u64 = 0
+    for _ in 0..10 { tell(first, TOKEN, 0); hops = hops + next().value + 1 }
+    Act.note("messages passed around 10,000 actors:", hops)
+    Act.note("time in ms:", (std.perf.now_ns() - t) / 1000000)
+    tell(first, STOP, 0)
+}
+
+/// Passes each message to the actor started after it, or from the last one back to `start`.
+fn ring_node(start: u32) needs { Act } {
+    let after = if Act.me() == start + RING { start } else { Act.me() + 1 }
+    while true {
+        let m = next()
+        if m.kind == TOKEN { tell(after, TOKEN, m.value + 1) } else { if after != start { tell(after, STOP, 0) }; return }
+    }
+}
+
+fn act(kind: u32, arg: u64) needs { Act } fails { Crash } {
+    if kind == SUPERVISOR { supervisor(arg.to_u32())? }
+    if kind == COUNTER { counter()? }
+    if kind == CLIENT { client() }
+    if kind == FLAKY { fail Crash { reason: 2 } }
+    if kind == BUSY { busy(arg) }
+    if kind == PINGER { pinger(arg.to_u32()) }
+    if kind == PONGER { ponger() }
+    if kind == RING_START { ring_start() }
+    if kind == RING_NODE { ring_node(arg.to_u32()) }
+    if kind == TRAP { let xs: Vec<u64> = []; Act.note("unreachable", xs[arg]) }
+}
+
+/// Where every actor starts. A declared failure ends only that actor.
+@export("blood_actor_main")
+pub fn actor_main(kind: u32, arg: u64) -> u32 needs { Act } {
+    try { act(kind, arg)?; 0u32 } catch { Crash { .. } => 1u32 }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } {
+    let name = std.sys.Env.arg(0) ?? ""
+    provide { Act } {
+        if name == "supervise" {
+            let _ = Act.spawn(SUPERVISOR, COUNTER.to_u64(), NOBODY)
+            let _ = Act.spawn(CLIENT, 0, NOBODY)
+        } else if name == "flaky" {
+            let _ = Act.spawn(SUPERVISOR, FLAKY.to_u64(), NOBODY)
+        } else if name == "rude" || name == "polite" {
+            for _ in 0..4 { let _ = Act.spawn(BUSY, if name == "polite" { 1u64 } else { 0u64 }, NOBODY) }
+            let p = Act.spawn(PONGER, 0, NOBODY)
+            let _ = Act.spawn(PINGER, p.to_u64(), NOBODY)
+        } else if name == "ring" {
+            let _ = Act.spawn(RING_START, 0, NOBODY)
+        } else if name == "trap" {
+            let _ = Act.spawn(SUPERVISOR, TRAP.to_u64(), NOBODY)
+        } else {
+            std.sys.Stdio.eprintln("usage: supervise | flaky | rude | polite | ring | trap")
+            return
+        }
+        Act.run()
+    }
+}

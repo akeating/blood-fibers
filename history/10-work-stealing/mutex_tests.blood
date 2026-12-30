@@ -1,0 +1,130 @@
+namespace fibers
+
+test "an update that pauses halfway is never lost" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let m = Mutex.new(0u64)
+        run(8) { _ => for _ in 0..500 { m.with { mut v => { let old = v; Fib.yield_now(); v = old + 1 } } } }
+        assert Mutex.into_inner(move m) == 4000
+    }
+}
+
+test "waiting fibers get the lock in order, even if the holder asks again at once" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let m = Mutex.new(0u32)
+        let order = std.sync.Channel.new<u32>(0)
+        run(4) { i =>
+            if i == 0 {
+                for _ in 0..3 { m.with { mut _v => { let _ = order.try_send(0); Fib.sleep_ms(2) } } }
+            } else { m.with { mut _v => { let _ = order.try_send(i) } } }
+        }
+        for want in [0u32, 1, 2, 3, 0, 0] { assert take(order) == Option.Some(want) }
+        std.sync.Channel.release(move order)
+        let _ = Mutex.into_inner(move m)
+    }
+}
+
+test "with_within gives up, and the lock still works" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let m = Mutex.new(1u64)
+        let gave_up = std.sync.Atomic.new(false)
+        run(3) { i =>
+            if i == 0 { m.with { mut v => { Fib.sleep_ms(30); v = v + 10 } } }
+            else if i == 1 {
+                if (m.with_within(5) { mut v => { v = v + 1000 } }) is .None { gave_up.store(true, .SeqCst) }
+                // Long enough for the holder to finish.
+                let _ = m.with_within(5000) { mut v => { v = v + 100 } }
+            } else { m.with { mut v => { v = v * 2 } } }
+        }
+        assert gave_up.load(.SeqCst)
+        // (1 + 10) * 2 + 100: fiber 2 was ahead of fiber 1's second try.
+        assert Mutex.into_inner(move m) == 122
+    }
+}
+
+struct Refused {}
+
+/// Adds 1, pauses, then fails if `refuse`.
+fn bump(mut v: u64, refuse: bool) needs { Fib } fails { Refused } {
+    v = v + 1
+    Fib.sleep_ms(2)
+    if refuse { fail Refused {} }
+}
+
+test "a failing body lets the lock go and keeps its changes" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let m = Mutex.new(0u64)
+        let caught = std.sync.Atomic.new(0u32)
+        run(2) { i =>
+            try { m.with { mut v => bump(mut v, i == 0)? } }
+            catch { Refused { .. } => { let _ = caught.fetch_add(1, .SeqCst) } }
+        }
+        assert caught.load(.SeqCst) == 1
+        assert Mutex.into_inner(move m) == 2
+    }
+}
+
+/// Uses the lock 20 times and records the most locks held at once.
+fn hold(m: Mutex<u64>, held: std.sync.Atomic<u32>, most: std.sync.Atomic<u32>) needs { Fib } {
+    for _ in 0..20 {
+        m.with { mut v => {
+            let now = held.fetch_add(1, .SeqCst) + 1
+            if now > most.load(.SeqCst) { most.store(now, .SeqCst) }
+            Fib.yield_now()
+            v = v + 1
+            let _ = held.fetch_sub(1, .SeqCst)
+        } }
+    }
+}
+
+test "fibers can hold different locks at the same time" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let a = Mutex.new(0u64)
+        let b = Mutex.new(0u64)
+        let held = std.sync.Atomic.new(0u32)
+        let most = std.sync.Atomic.new(0u32)
+        run(20) { i => if i % 2 == 0 { hold(a, held, most) } else { hold(b, held, most) } }
+        assert most.load(.SeqCst) == 2
+        assert Mutex.into_inner(move a) == 200
+        assert Mutex.into_inner(move b) == 200
+    }
+}
+
+test "a lock around a socket keeps each message together" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let mixed = std.sync.Atomic.new(0u32)
+        let received = std.sync.Atomic.new(0u64)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            let dialled = Channel.new<Socket>(1)
+            run(1) { _ => if dial(port) is .Some(s) { if dialled.send(move s) is .Some(back) { Socket.release(move back) } } }
+            if (try { Option.Some(dialled.recv()?) } catch { std.sync.ChannelClosed => Option<Socket>.None }) is .Some(s) {
+                let shared = Mutex.new(move s)
+                let writers = std.sync.Atomic.new(4u32)
+                run(5) { i =>
+                    if i < 4 {
+                        // One message is 10 separate writes of 100 bytes, with a pause after each.
+                        let part: Vec<u8> = Vec.filled<u8>(100, i.to_u8() + 1)
+                        for _ in 0..5 {
+                            shared.with { mut s => for _ in 0..10 { try { s.write(part)? } catch { std.os.Errno { .. } => {} }; Fib.yield_now() } }
+                        }
+                        if writers.fetch_sub(1, .SeqCst) == 1 { shared.with { mut s => try { s.end_writing()? } catch { std.os.Errno { .. } => {} } } }
+                    } else {
+                        if (try { l.accept()? } catch { std.os.Errno { .. } => Option<Socket>.None }) is .Some(peer) {
+                            let all: Vec<u8> = []
+                            let buffer: Vec<u8> = Vec.filled<u8>(4096, 0)
+                            try { while true { let n = peer.read(mut buffer)?; if n == 0 { break }; for k in 0..n { all.push(buffer[k]) } } } catch { std.os.Errno { .. } => {} }
+                            received.store(all.len(), .SeqCst)
+                            for k in 0..all.len() { if all[k] != all[k / 1000 * 1000] { let _ = mixed.fetch_add(1, .SeqCst) } }
+                            Socket.release(move peer)
+                        }
+                    }
+                }
+                Socket.release(Mutex.into_inner(move shared))
+            }
+            Channel.release_with(move dialled) { move s => Socket.release(move s) }
+            Listener.release(move l)
+        }
+        assert received.load(.SeqCst) == 20000
+        assert mixed.load(.SeqCst) == 0
+    }
+}

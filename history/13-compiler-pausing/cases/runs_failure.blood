@@ -1,0 +1,8 @@
+// expect: result 500
+namespace demo
+
+@derive(Eq) struct Bad { n: u64 }
+@inline(never)
+fn pausing_g(n: u64) -> u64 fails { Bad } { std.pausing.pausing_point(); if n > 3 { fail Bad { n } }; n }
+@inline(never)
+fn pausing_f(n: u64) -> u64 { try { pausing_g(n)? } catch { Bad { n } => n * 100 } }

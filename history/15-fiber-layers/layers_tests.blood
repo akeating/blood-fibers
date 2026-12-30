@@ -1,0 +1,216 @@
+namespace fibers
+
+fn kind_of(k: std.sys.IoKind) -> str { "$k" }
+
+/// Waits up to `ms`, and describes the events.
+fn seen(mut p: std.sys.Poller, ms: u64) -> str needs { std.sys.Poll } {
+    let out: Vec<std.sys.PollEvent> = Vec.new()
+    let n = try { std.sys.Poll.wait(mut p, mut out, Option.Some(ms * 1000000))? } catch { std.sys.IoError { kind, .. } => return "wait failed: ${kind_of(kind)}" }
+    let text = "$n:"
+    for e in out { text = "$text ${e.token.raw} r=${e.readable} w=${e.writable} h=${e.hangup} e=${e.error}" }
+    text
+}
+
+fn tried(r: Result<(), std.sys.IoError>) -> str { match r { .Ok(_) => "ok", .Err(e) => kind_of(e.kind) } }
+
+/// Uses every operation of a poller and records each answer.
+fn poll_script() -> str needs { Fib, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let log = ""
+    let l = Listener.open(0)?
+    defer Listener.release(move l)
+    let client = Socket.connect(l.port()?)?
+    defer Socket.release(move client)
+    let server = match move l.accept()? { .Some(s) => move s, .None => fail std.os.Errno { code: 0 } }
+    defer Socket.release(move server)
+    let fd = server.fd
+    let read = std.sys.Interest.of(.Readable)
+    let p = std.sys.Poll.open()?
+    log = "${log}watch nothing: ${tried(try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.empty()))}\n"
+    log = "${log}change unknown: ${tried(try std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: 1 }, read))}\n"
+    log = "${log}watch: ${tried(try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 7 }, read))}\n"
+    log = "${log}watch twice: ${tried(try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 8 }, read))}\n"
+    log = "${log}quiet: ${seen(mut p, 0)}\n"
+    log = "${log}quiet for 5 ms: ${seen(mut p, 5)}\n"
+    client.write(std.bytes.of_str("abc"))?
+    log = "${log}data: ${seen(mut p, 1000)}\n"
+    log = "${log}still unread: ${seen(mut p, 1000)}\n"
+    log = "${log}change to edge: ${tried(try std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: 9 }, read.with(.Edge)))}\n"
+    log = "${log}edge: ${seen(mut p, 1000)}\n"
+    log = "${log}edge again: ${seen(mut p, 5)}\n"
+    client.write(std.bytes.of_str("d"))?
+    log = "${log}edge, new data: ${seen(mut p, 1000)}\n"
+    log = "${log}change to writable: ${tried(try std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: 10 }, std.sys.Interest.of(.Writable)))}\n"
+    log = "${log}writable: ${seen(mut p, 1000)}\n"
+    log = "${log}change to readable: ${tried(try std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: 11 }, read))}\n"
+    client.end_writing()?
+    // The end can arrive after the unread data, so wait for the first report that has it.
+    let ended = ""
+    for _ in 0..1000 { ended = seen(mut p, 1000); if ended.contains("h=true") { break }; Fib.sleep_ms(1) }
+    log = "${log}end: $ended\n"
+    log = "${log}forget: ${tried(try std.sys.Poll.deregister(mut p, fd))}\n"
+    log = "${log}forgotten: ${seen(mut p, 5)}\n"
+    log = "${log}bad descriptor: ${tried(try std.sys.Poll.register(mut p, 9999, std.sys.Token { raw: 1 }, read))}\n"
+    std.sys.Poll.close(mut p)?
+    log = "${log}closed: ${seen(mut p, 5)}\n"
+    log = "${log}close again: ${tried(try std.sys.Poll.close(mut p))}\n"
+    log
+}
+
+fn script_text() -> str needs { Fib, std.sys.Poll, std.tasks.Tasks } {
+    let text = std.sync.Mutex.new("")
+    defer { let _ = std.sync.Mutex.into_inner(move text) }
+    run(1) { _ =>
+        let got = try { poll_script()? } catch { std.os.Errno { code } => "socket error $code", std.sys.IoError { kind, .. } => "poll error ${kind_of(kind)}" }
+        text.with { mut t => t = got.clone() }
+    }
+    text.with { mut t => t.clone() }
+}
+
+test "FiberPoll answers as std's layer does" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let std_text = provide { std.sys.Poll.Live } { script_text() }
+        let our_text = provide { FiberPoll } { script_text() }
+        assert our_text == std_text
+        assert std_text.contains("close again")
+    }
+}
+
+test "a fiber that waits in std's services lets the others run" {
+    provide { Fib, std.tasks.PoolTasks, std.sys.Clock.Live, FiberClock, FiberPoll } {
+        let turns = std.sync.Atomic.new<u64>(0)
+        let early = std.sync.Atomic.new<u64>(0)
+        let start = std.sys.Clock.now()
+        run(40) { i =>
+            if i % 2 == 0 {
+                std.sys.Clock.sleep(std.time.millis(50))
+            } else {
+                try {
+                    let p = std.sys.Poll.open()?
+                    let out: Vec<std.sys.PollEvent> = Vec.new()
+                    if std.sys.Poll.wait(mut p, mut out, Option.Some(50000000))? != 0 { let _ = early.fetch_add(1, .SeqCst) }
+                    std.sys.Poll.close(mut p)?
+                } catch { std.sys.IoError { .. } => { let _ = early.fetch_add(1, .SeqCst) } }
+            }
+            if std.sys.Clock.now() - start < 50000000 { let _ = early.fetch_add(1, .SeqCst) }
+            let _ = turns.fetch_add(1, .SeqCst)
+        }
+        let ms = (std.sys.Clock.now() - start) / 1000000
+        assert turns.load(.SeqCst) == 40
+        assert early.load(.SeqCst) == 0
+        // One after another they would take 2,000 ms.
+        assert ms < 1000
+    }
+}
+
+/// Asks for `path` and returns whether the reply is 200 with `path`'s name in it.
+fn get(port: u16, path: str) -> bool needs { Fib } {
+    try {
+        let s = Socket.connect(port)?
+        defer Socket.abort(move s)
+        s.write(std.bytes.of_str("GET /$path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+        let buffer: Vec<u8> = Vec.filled<u8>(2048, 0)
+        let len = 0u64
+        while len < 2048 {
+            let n = s.read_within(mut buffer[len..], 5000)?
+            if n == 0 { break }
+            len = len + n
+        }
+        let reply = std.bytes.to_str(buffer[0..len]) ?? ""
+        reply.starts_with("HTTP/1.1 200") && reply.contains(path)
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Runs `loops` server loops on `threads` threads, with one client per item of the pattern slow, fast,
+/// slow, fast... Returns the number of correct replies, and of fast ones that came before any slow one.
+fn serve_and_ask(threads: u32, loops: u32, clients: u32) -> (u64, u64) needs { Fib, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let correct = std.sync.Atomic.new<u64>(0)
+    let early = std.sync.Atomic.new<u64>(0)
+    let slow_done = std.sync.Atomic.new<u64>(0)
+    let left = std.sync.Atomic.new<u64>(clients.to_u64())
+    run_on(threads, loops + clients) { i =>
+        if i < loops {
+            let options = http.ServeOptions { max_conns: 1, tick_ms: Option.Some(10), config: http.Config { queue_at_cap: true } }
+            serve_loop(listener, options, 0, { _ => if left.load(.SeqCst) == 0 { http.TickAction.Stop } else { http.TickAction.Continue } })
+        } else {
+            let slow = (i - loops) % 2 == 0
+            if get(port, if slow { "slow" } else { "fast" }) { let _ = correct.fetch_add(1, .SeqCst) }
+            if slow { let _ = slow_done.fetch_add(1, .SeqCst) } else if slow_done.load(.SeqCst) == 0 { let _ = early.fetch_add(1, .SeqCst) }
+            let _ = left.fetch_sub(1, .SeqCst)
+        }
+    }
+    (correct.load(.SeqCst), early.load(.SeqCst))
+}
+
+test "an http handler that waits does not hold up the others" {
+    provide { std.sys.Host } {
+        provide { Fib, std.tasks.PoolTasks, FiberNet, FiberPoll, FiberClock } {
+            assert serve_and_ask(1, 30, 40)? == (40, 20)
+            assert serve_and_ask(4, 30, 40)? == (40, 20)
+        }
+    }
+}
+
+test "clients beyond the number of loops wait their turn" {
+    provide { std.sys.Host } {
+        provide { Fib, std.tasks.PoolTasks, FiberNet, FiberPoll, FiberClock } {
+            let (correct, _) = serve_and_ask(2, 5, 40)?
+            assert correct == 40
+        }
+    }
+}
+
+fn open_listeners(n: u64) -> Vec<i32> needs { Fib } fails { std.os.Errno } {
+    let open: Vec<i32> = []
+    for _ in 0..n { open.push(Fib.listen(0)?) }
+    open
+}
+
+/// Watches each listener, with tokens from `first`. Returns how many the poller refused.
+fn watch_each(mut p: std.sys.Poller, open: [i32], first: u64) -> u64 needs { std.sys.Poll } {
+    let refused = 0u64
+    for i in 0..open.len() {
+        if (try std.sys.Poll.register(mut p, open[i], std.sys.Token { raw: first + i }, std.sys.Interest.of(.Readable))) is Result.Err(_) { refused = refused + 1 }
+    }
+    refused
+}
+
+/// Watches 20 listeners and closes them without telling the poller, so that it has to clean up its list. Then
+/// it watches 40 others, connects to them, and adds up the tokens that the poller reports.
+fn many_watched() -> (u64, u64) needs { Fib, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    let early = open_listeners(20)?
+    // Opened before the others close, because the system would give them the same numbers again.
+    let open = open_listeners(40)?
+    let refused = watch_each(mut p, early, 0)
+    for fd in early { Fib.close(fd) }
+    refused = refused + watch_each(mut p, open, 100)
+    // A second try is refused, and must not change a token.
+    let again = watch_each(mut p, open, 9000)
+    let clients: Vec<i32> = []
+    for fd in open { clients.push(Fib.connect(Fib.port(fd)?.to_u16())?) }
+    let out: Vec<std.sys.PollEvent> = Vec.new()
+    // The last connections can arrive a little later. The events stay until then.
+    let n = 0u64
+    for _ in 0..1000 { n = std.sys.Poll.wait(mut p, mut out, Option.Some(1000000000))?; if n == 40 { break }; Fib.sleep_ms(1) }
+    let sum = 0u64
+    for e in out { sum = sum + e.token.raw }
+    std.sys.Poll.close(mut p)?
+    for fd in clients { Fib.abort(fd) }
+    for fd in open { Fib.close(fd) }
+    (refused * 1000000 + again * 1000 + n, sum)
+}
+
+test "a poller keeps each socket's token" {
+    provide { Fib, std.tasks.PoolTasks, FiberPoll } {
+        let got = std.sync.Atomic.new<u64>(0)
+        run(1) { _ =>
+            let (counts, sum) = try { many_watched()? } catch { _ => (0u64, 0u64) }
+            // Nothing refused at first, 40 refused the second time, 40 events, and the tokens 100 to 139.
+            if counts == 40040 { got.store(sum, .SeqCst) }
+        }
+        assert got.load(.SeqCst) == 4780
+    }
+}

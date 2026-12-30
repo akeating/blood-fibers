@@ -1,0 +1,123 @@
+/// Fibers on one thread. One that waits lets the others run.
+///
+/// Fibers change only where one pauses: `yield_now`, `sleep_ms`, or a `Channel` or `Sink` call that has to
+/// wait. Blood's own waiting calls, such as `std.sync.Channel.recv`, block every fiber.
+namespace fibers
+
+priv const ALL: u32 = 4294967295
+priv const NEVER: u64 = 0
+
+/// The time limit of a `_within` call passed first.
+pub struct TimedOut {}
+
+/// Runs `body(0)` to `body(n - 1)`, each on its own fiber, and returns when all have finished.
+/// `body` can use the caller's values, but cannot change its variables.
+/// A run inside a fiber holds up the other fibers until it ends.
+/// Do not pause inside `provide { std.mem.Arena }`. That memory belongs to the system thread, so fibers that
+/// take turns there overwrite each other's data. Use a `Vec` or `std.arena.Arena`.
+pub fn run(n: u32, body: u32 -> () from {}) needs { Fib, std.tasks.Tasks } {
+    // This runs nothing, because the list is empty. It makes the compiler apply `par_for`'s capture
+    // rules to `body`. Without it, one fiber can grow a `Vec` while a paused fiber holds a view into
+    // it: AddressSanitizer reported a use-after-free for that program.
+    let none: Vec<u32> = []
+    std.tasks.par_for(none, body)
+    Fib.start(n, body)
+}
+
+/// A bounded queue. The fiber pauses when `send` finds it full or `recv` finds it empty.
+pub linear struct Channel<T> { priv inner: std.sync.Channel<T>, priv key: u64 }
+
+/// An address: the sending end of a `Channel`. Releasing the last one closes the channel.
+pub linear struct Sink<T> { priv inner: std.sync.Sink<T>, priv key: u64 }
+
+// `key` is waited on for an item, and `key + 1` for room. A sink can outlive its channel, so each counts as
+// a user of the keys.
+
+pub fn Channel.new<T: ?Discard + std.Portable>(capacity: u64) -> Channel<T> needs { Fib } requires capacity > 0 {
+    Channel<T> { inner: std.sync.Channel.new<T>(capacity), key: Fib.new_keys() }
+}
+
+pub fn Channel.sink<T: ?Discard + std.Portable>(ch: Channel<T>) -> Sink<T> needs { Fib } {
+    Fib.share_keys(ch.key)
+    Sink<T> { inner: ch.inner.sink(), key: ch.key }
+}
+
+/// Takes the next item. Fails once the channel is closed and empty.
+pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T needs { Fib } fails { std.sync.ChannelClosed } {
+    loop {
+        match move ch.inner.try_recv() {
+            .Ok(item) => { Fib.wake(ch.key + 1, 1); return item }
+            .Err(.Closed) => fail std.sync.ChannelClosed {}
+            .Err(.Empty) => { let _ = Fib.wait(ch.key, NEVER); continue }
+        }
+    }
+}
+
+/// Like `recv`, but waits for at most `ms` milliseconds.
+pub fn Channel.recv_within<T: ?Discard + std.Portable>(ch: Channel<T>, ms: u64) -> T needs { Fib } fails { std.sync.ChannelClosed, TimedOut } {
+    let deadline = Fib.deadline(ms)
+    let expired = false
+    loop {
+        match move ch.inner.try_recv() {
+            .Ok(item) => { Fib.wake(ch.key + 1, 1); return item }
+            .Err(.Closed) => fail std.sync.ChannelClosed {}
+            .Err(.Empty) => {
+                if expired { fail TimedOut {} }
+                expired = Fib.wait(ch.key, deadline) == 0
+                continue
+            }
+        }
+    }
+}
+
+/// Sends `item`, or returns it if the channel is closed.
+pub fn Channel.send<T: ?Discard + std.Portable>(ch: Channel<T>, move item: T) -> Option<T> needs { Fib } {
+    loop {
+        match move ch.inner.try_send(move item) {
+            .Ok(_) => { Fib.wake(ch.key, 1); return .None }
+            .Err(e) => match move e {
+                .Closed { item: back } => return .Some(move back)
+                .Full { item: back } => { item = back; let _ = Fib.wait(ch.key + 1, NEVER); continue }
+            }
+        }
+    }
+}
+
+/// Refuses new items. Receivers still get what is queued.
+pub fn Channel.close<T: ?Discard + std.Portable>(ch: Channel<T>) needs { Fib } {
+    std.sync.Channel.close(ch.inner)
+    Fib.wake(ch.key, ALL)
+    Fib.wake(ch.key + 1, ALL)
+}
+
+/// Ends the channel and passes `drop_item` everything still queued.
+pub fn Channel.release_with<T: ?Discard + std.Portable>(move ch: Channel<T>, drop_item: (move T) -> () from { drop_item }) needs { Fib } {
+    let Channel { inner, key } = move ch
+    Fib.end_keys(key)
+    std.sync.Channel.close_drain(move inner, drop_item)
+}
+
+pub fn Sink.send<T: ?Discard + std.Portable>(s: Sink<T>, move item: T) -> Option<T> needs { Fib } {
+    loop {
+        match move s.inner.try_send(move item) {
+            .Ok(_) => { Fib.wake(s.key, 1); return .None }
+            .Err(e) => match move e {
+                .Closed { item: back } => return .Some(move back)
+                .Full { item: back } => { item = back; let _ = Fib.wait(s.key + 1, NEVER); continue }
+            }
+        }
+    }
+}
+
+pub fn Sink.share<T: ?Discard + std.Portable>(s: Sink<T>) -> Sink<T> needs { Fib } {
+    Fib.share_keys(s.key)
+    Sink<T> { inner: s.inner.share(), key: s.key }
+}
+
+pub fn Sink.release<T: ?Discard + std.Portable>(move s: Sink<T>) needs { Fib } {
+    let Sink { inner, key } = move s
+    std.sync.Sink.release(move inner)
+    // If that was the last sink, receivers have to learn that the channel closed.
+    Fib.wake(key, ALL)
+    Fib.end_keys(key)
+}

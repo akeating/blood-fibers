@@ -1,0 +1,9 @@
+# Made by the scripts and by `blood build`
+.blood/
+__pycache__/
+.DS_Store
+rel
+dev
+asan
+tsan
+plain

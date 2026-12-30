@@ -1,0 +1,9 @@
+// expect: it cannot call a function value
+namespace demo
+
+@inline(never)
+fn pausing_g(n: u64) -> u64 { let a = n * 3; std.pausing.pausing_point(); a + n }
+@inline(never)
+fn pick(n: u64) -> fn(u64) -> u64 { if n > 3 { pausing_g } else { { x => x } } }
+@inline(never)
+fn pausing_f(n: u64) -> u64 { let a = n + 1; let g = pick(n); g(n) + a * 1000 }

@@ -1,0 +1,125 @@
+namespace fibers
+
+fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }
+
+/// 1 for an item, 2 for a closed channel, 3 for a timeout.
+fn outcome(ch: Channel<u64>, ms: u64) -> u32 needs { Fib } {
+    try { let _ = ch.recv_within(ms)?; 1u32 } catch { std.sync.ChannelClosed => 2u32, TimedOut => 3u32 }
+}
+
+test "recv_within reports an item, a closed channel or a timeout" {
+    provide { Fib, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let ch = Channel.new<u64>(1)
+        let seen = std.sync.Channel.new<u32>(0)
+        let start = std.sys.Clock.now()
+        let waited = std.sync.Atomic.new(0u64)
+        run(2) { i =>
+            if i == 0 {
+                let _ = seen.try_send(outcome(ch, 20))
+                waited.store(elapsed_ms(start), .SeqCst)
+                let _ = seen.try_send(outcome(ch, 5000))
+                let _ = seen.try_send(outcome(ch, 5000))
+            } else {
+                Fib.sleep_ms(40)
+                let _ = ch.send(7)
+                Fib.sleep_ms(10)
+                ch.close()
+            }
+        }
+        // The 5000 ms limits ended early, so they were cancelled.
+        assert elapsed_ms(start) < 2000
+        assert waited.load(.SeqCst) >= 20
+        assert take(seen) == Option.Some(3)
+        assert take(seen) == Option.Some(1)
+        assert take(seen) == Option.Some(2)
+        std.sync.Channel.release(move seen)
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "no item is lost or repeated when deadlines and items arrive together" {
+    provide { Fib, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let ch = Channel.new<u64>(1)
+        let sum = std.sync.Atomic.new(0u64)
+        let count = std.sync.Atomic.new(0u64)
+        let timeouts = std.sync.Atomic.new(0u64)
+        let senders = std.sync.Atomic.new(20u32)
+        run(70) { i =>
+            if i < 20 {
+                for n in 0..50 {
+                    Fib.sleep_ms((n * 7 + i.to_u64()) % 4)
+                    let _ = ch.send(i.to_u64() * 50 + n)
+                }
+                if senders.fetch_sub(1, .SeqCst) == 1 { ch.close() }
+            } else {
+                while true {
+                    try {
+                        let _ = sum.fetch_add(ch.recv_within(i.to_u64() % 5)?, .SeqCst)
+                        let _ = count.fetch_add(1, .SeqCst)
+                    } catch {
+                        TimedOut => { let _ = timeouts.fetch_add(1, .SeqCst) },
+                        std.sync.ChannelClosed => return,
+                    }
+                    Fib.yield_now()
+                }
+            }
+        }
+        assert count.load(.SeqCst) == 1000
+        assert sum.load(.SeqCst) == 499500
+        assert timeouts.load(.SeqCst) > 0
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "many timers set out of order expire in order" {
+    provide { Fib, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let order = std.sync.Channel.new<u32>(0)
+        // 37 and 100 share no factor, so each delay from 0 to 99 is used once, 2 ms apart.
+        run(100) { i => { let delay = i * 37 % 100; Fib.sleep_ms(delay.to_u64() * 2 + 5); let _ = order.try_send(delay) } }
+        for want in 0u32..100 { assert take(order) == Option.Some(want) }
+        std.sync.Channel.release(move order)
+    }
+}
+
+
+test "read_within and write_within stop waiting for a silent peer" {
+    provide { Fib, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let read_code = std.sync.Atomic.new(0i32)
+        let write_code = std.sync.Atomic.new(0i32)
+        let late = std.sync.Atomic.new(0u64)
+        let start = std.sys.Clock.now()
+        if open() is .Some(l) {
+            let port = port_of(l)
+            let done = Channel.new<u64>(1)
+            run(2) { i =>
+                if i == 0 {
+                    // Accepts, sends one byte after 30 ms, then neither reads nor writes.
+                    if (try { l.accept()? } catch { std.os.Errno { .. } => Option<Socket>.None }) is .Some(s) {
+                        Fib.sleep_ms(30)
+                        let one: Vec<u8> = [9]
+                        try { s.write(one)? } catch { std.os.Errno { code } => write_code.store(code, .SeqCst) }
+                        let _ = done.recv() ?? 0
+                        Socket.release(move s)
+                    }
+                } else {
+                    if dial(port) is .Some(s) {
+                        let into: Vec<u8> = Vec.filled<u8>(16, 0)
+                        try { let _ = s.read_within(mut into, 10)? } catch { std.os.Errno { code } => read_code.store(code, .SeqCst) }
+                        // The connection still works after a timeout.
+                        try { late.store(s.read_within(mut into, 5000)?, .SeqCst) } catch { std.os.Errno { code } => read_code.store(code, .SeqCst) }
+                        let big: Vec<u8> = Vec.filled<u8>(8000000, 1)
+                        try { s.write_within(big, 30)? } catch { std.os.Errno { code } => write_code.store(code, .SeqCst) }
+                        Socket.release(move s)
+                    }
+                    let _ = done.send(1)
+                }
+            }
+            Channel.release_with(move done, drop_number)
+            Listener.release(move l)
+        }
+        assert read_code.load(.SeqCst) == TIMED_OUT
+        assert late.load(.SeqCst) == 1
+        assert write_code.load(.SeqCst) == TIMED_OUT
+        assert elapsed_ms(start) < 2000
+    }
+}

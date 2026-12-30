@@ -1,0 +1,82 @@
+namespace fibers
+
+fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }
+
+/// 1 for an item, 2 for a closed channel, 3 for a timeout.
+fn outcome(ch: Channel<u64>, ms: u64) -> u32 needs { Fib } {
+    try { let _ = ch.recv_within(ms)?; 1u32 } catch { std.sync.ChannelClosed => 2u32, TimedOut => 3u32 }
+}
+
+test "recv_within reports an item, a closed channel or a timeout" {
+    provide { std.Unsafe } { provide { Sys, Call, std.tasks.PoolTasks, std.sys.Clock.Live } { provide { FiberThread } {
+        let ch = Channel.new<u64>(1)
+        let seen = std.sync.Channel.new<u32>(0)
+        let start = std.sys.Clock.now()
+        let waited = std.sync.Atomic.new(0u64)
+        run(2) { i =>
+            if i == 0 {
+                let _ = seen.try_send(outcome(ch, 20))
+                waited.store(elapsed_ms(start), .SeqCst)
+                let _ = seen.try_send(outcome(ch, 5000))
+                let _ = seen.try_send(outcome(ch, 5000))
+            } else {
+                Fib.sleep_ms(40)
+                let _ = ch.send(7)
+                Fib.sleep_ms(10)
+                ch.close()
+            }
+        }
+        // The 5000 ms limits ended early, so they were cancelled.
+        assert elapsed_ms(start) < 2000
+        assert waited.load(.SeqCst) >= 20
+        assert take(seen) == Option.Some(3)
+        assert take(seen) == Option.Some(1)
+        assert take(seen) == Option.Some(2)
+        std.sync.Channel.release(move seen)
+        Channel.release_with(move ch, drop_number)
+    } } }
+}
+
+test "no item is lost or repeated when deadlines and items arrive together" {
+    provide { std.Unsafe } { provide { Sys, Call, std.tasks.PoolTasks, std.sys.Clock.Live } { provide { FiberThread } {
+        let ch = Channel.new<u64>(1)
+        let sum = std.sync.Atomic.new(0u64)
+        let count = std.sync.Atomic.new(0u64)
+        let timeouts = std.sync.Atomic.new(0u64)
+        let senders = std.sync.Atomic.new(20u32)
+        run(70) { i =>
+            if i < 20 {
+                for n in 0..50 {
+                    Fib.sleep_ms((n * 7 + i.to_u64()) % 4)
+                    let _ = ch.send(i.to_u64() * 50 + n)
+                }
+                if senders.fetch_sub(1, .SeqCst) == 1 { ch.close() }
+            } else {
+                while true {
+                    try {
+                        let _ = sum.fetch_add(ch.recv_within(i.to_u64() % 5)?, .SeqCst)
+                        let _ = count.fetch_add(1, .SeqCst)
+                    } catch {
+                        TimedOut => { let _ = timeouts.fetch_add(1, .SeqCst) },
+                        std.sync.ChannelClosed => return,
+                    }
+                    Fib.yield_now()
+                }
+            }
+        }
+        assert count.load(.SeqCst) == 1000
+        assert sum.load(.SeqCst) == 499500
+        assert timeouts.load(.SeqCst) > 0
+        Channel.release_with(move ch, drop_number)
+    } } }
+}
+
+test "many timers set out of order expire in order" {
+    provide { std.Unsafe } { provide { Sys, Call, std.tasks.PoolTasks, std.sys.Clock.Live } { provide { FiberThread } {
+        let order = std.sync.Channel.new<u32>(0)
+        // 37 and 100 share no factor, so each delay from 0 to 99 is used once, 2 ms apart.
+        run(100) { i => { let delay = i * 37 % 100; Fib.sleep_ms(delay.to_u64() * 2 + 5); let _ = order.try_send(delay) } }
+        for want in 0u32..100 { assert take(order) == Option.Some(want) }
+        std.sync.Channel.release(move order)
+    } } }
+}

@@ -1,0 +1,102 @@
+/// Calls to other services that hold no task while they wait. One task runs `watch`, which owns all the calls.
+namespace site
+
+const LONGEST_REPLY: u64 = 65536
+
+/// What the task that watches the calls gets from others.
+enum Word {
+    /// A worker has done the short part of a page.
+    Page { request: u64, sum: u64, id: str },
+    /// Actor `who` wants the answer of `url`.
+    Call { who: u64, url: str },
+    /// Actor `who` is free again.
+    Ended { who: u64 },
+}
+
+/// A way to tell the watching task something.
+struct Line { words: view std.sync.Channel<Word>, bell: view std.sys.Waker }
+
+fn tell(l: Line, move w: Word) {
+    let _ = std.sync.Channel.try_send(l.words, move w)
+    std.sys.Waker.wake(l.bell)
+}
+
+struct Calls {
+    core: http.ClientReactorCore,
+    config: http.ClientReactorConfig,
+    /// For each place of the client, the actor that waits, what has arrived, and the open reply.
+    who: Vec<u64>,
+    round: Vec<u32>,
+    text: Vec<std.bytes.Bytes>,
+    body: Vec<Option<http.BodyHandle>>,
+}
+
+fn drop_body(mut c: Calls, move b: http.BodyHandle) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let _ = c.core.submit_close(move b, false, std.sys.Clock.now())
+}
+
+fn put_body(mut c: Calls, k: u64, move b: Option<http.BodyHandle>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match std.mem.replace(mut c.body[k], move b) { .Some(old) => drop_body(mut c, move old), .None => () }
+}
+
+fn read_more(mut c: Calls, k: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match std.mem.replace(mut c.body[k], .None) {
+        .Some(b) => {
+            let good = c.core.submit_read(b, LONGEST_REPLY, std.sys.Clock.now()) is .Ok(_)
+            put_body(mut c, k, .Some(move b))
+            good
+        },
+        .None => false,
+    }
+}
+
+/// Starts a call. Returns false if the address is not accepted.
+fn start(mut c: Calls, who: u64, url: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let prepared: Option<http.PreparedOpen> = try { c.config.prepare_request(http.ClientRequest.get(url), .None, ["127.0.0.1"])? }
+    match move prepared {
+        .Some(p) => {
+            let t = c.core.submit_open(move p, std.sys.Clock.now())
+            if t.gen == 0 { return false }
+            let k = t.slot.to_u64()
+            while c.who.len() <= k { c.who.push(0); c.round.push(0); c.text.push(std.bytes.Bytes.new()); std.Vec.push_linear(mut c.body, .None) }
+            c.who[k] = who
+            c.round[k] = t.gen
+            c.text[k] = std.bytes.Bytes.new()
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Goes on with every call that something happened to, and gives each finished one to `done`.
+fn go_on(mut c: Calls, done: |u64, move Option<str>| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    while c.core.has_events() {
+        for e in move c.core.take_events() {
+            match move e {
+                .Opened { slot, gen, response } => {
+                    let k = slot.to_u64()
+                    let (status, _, body) = http.OpenedResponse.into_parts(move response)
+                    if c.round[k] != gen { drop_body(mut c, move body); continue }
+                    put_body(mut c, k, .Some(move body))
+                    if status != 200 || !read_more(mut c, k) { put_body(mut c, k, .None); done(c.who[k], .None) }
+                },
+                .ReadDone { slot, gen, chunk } => {
+                    let k = slot.to_u64()
+                    if c.round[k] != gen { continue }
+                    c.text[k].push_bytes(chunk.data.view_of())
+                    let more = !chunk.done && c.text[k].len() < LONGEST_REPLY && read_more(mut c, k)
+                    if !more {
+                        put_body(mut c, k, .None)
+                        done(c.who[k], move if chunk.done { try { std.bytes.to_str(c.text[k].view_of())? } } else { .None })
+                    }
+                },
+                .ReadFailed { slot, gen, .. } => {
+                    let k = slot.to_u64()
+                    if c.round[k] == gen { put_body(mut c, k, .None); done(c.who[k], .None) }
+                },
+                .OpenFailed { slot, gen, .. } => if gen != 0 && c.round[slot.to_u64()] == gen { done(c.who[slot.to_u64()], .None) },
+                .Closed { .. } => (),
+            }
+        }
+    }
+}

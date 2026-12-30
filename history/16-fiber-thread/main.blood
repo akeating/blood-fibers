@@ -1,0 +1,40 @@
+namespace fibers
+
+fn drop_text(move _t: Vec<u8>) {}
+
+fn since(start: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() - start }
+
+/// `sleep N`: N fibers sleep for 100 ms. `idle`: one sleeps for 2 s. `messages`: 1,000,000 messages from four
+/// fibers to one. `deadlock`: one waits for a message that never comes. `outside`: pauses outside `run`.
+/// Otherwise measures a pause.
+pub fn main() needs { std.sys.Stdio, std.sys.Env } {
+    let mode = std.sys.Env.arg(0) ?? "pause"
+    let n = std.num.parse_u32(std.sys.Env.arg(1) ?? "10000") ?? 10000
+    provide { std.Unsafe } { provide { Sys, Call, std.tasks.PoolTasks, std.sys.Clock.Live } { provide { FiberThread } {
+        let start = std.sys.Clock.now()
+        if mode == "sleep" {
+            run(n) { _ => Fib.sleep_ms(100) }
+            std.sys.Stdio.eprintln("$n fibers slept for 100 ms in ${since(start) / 1000000} ms")
+        } else if mode == "idle" {
+            run(1) { _ => Fib.sleep_ms(2000) }
+        } else if mode == "messages" {
+            let ch = Channel.new<u64>(64)
+            let sum = std.sync.Atomic.new<u64>(0)
+            run(5) { i =>
+                if i == 4 { let s = 0u64; for _ in 0..1000000 { s = s + (ch.recv() ?? 0) }; sum.store(s, .SeqCst) }
+                else { for k in 0u64..250000 { let _ = ch.send(k) } }
+            }
+            Channel.release_with(move ch, { move _ => () })
+            std.sys.Stdio.eprintln("1,000,000 messages in ${since(start) / 1000000} ms, right sum: ${sum.load(.SeqCst) == 124999500000}")
+        } else if mode == "deadlock" {
+            let ch = Channel.new<u64>(1)
+            run(2) { i => if i == 0 { let _ = ch.recv() ?? 0 } }
+            Channel.release_with(move ch, { move _ => () })
+        } else if mode == "outside" {
+            Fib.yield_now()
+        } else {
+            run(2) { _ => for _ in 0..5000000 { Fib.yield_now() } }
+            std.sys.Stdio.eprintln("one pause: ${since(start) / 10000000} ns")
+        }
+    } } }
+}

@@ -1,0 +1,396 @@
+/// TCP connections for the tasks of `pausing_tasks.blood`. They reach only this machine (127.0.0.1).
+///
+/// One thread that has nothing else to do waits on a kernel queue (`kqueue`) for all the sockets. When
+/// one is ready, its task goes on and tries again.
+namespace std.sync;
+
+/// Lets tasks connect and make channels. See [[std.pausing.Hub.net]].
+@derive(Copy) pub struct std.pausing.Net { priv block: u64 }
+
+/// Accepts connections. Release it after the run.
+pub linear struct std.pausing.Listener { priv block: u64 }
+
+/// A listener's address, for tasks. Any number of tasks may accept on one.
+@derive(Copy) pub struct std.pausing.Entry { priv block: u64 }
+
+/// One connection. It may be copied and kept across pauses. Call [[std.pausing.Conn.close]] once, when no
+/// task uses it any more: using it after that is not detected. One task may read while another writes.
+@derive(Copy) pub struct std.pausing.Conn { priv block: u64 }
+
+priv fn std.pausing.Conn.at(block: u64) -> std.pausing.Conn { std.pausing.Conn { block } }
+
+/// A buffer that a read or a write gives back. `used` counts the bytes read or written. `error` is 0 or
+/// the system's error number, such as [[std.pausing.TIMED_OUT]]. A read of 0 bytes without an error means
+/// that the other side has finished.
+pub struct std.pausing.Chunk { pub bytes: Vec<u8>, pub used: u64, pub error: i32 }
+
+pub const std.pausing.TIMED_OUT: i32 = 60
+
+// In a socket's block, where a channel has its own words. `PB_CLOSED` means that a listener was stopped.
+priv const PS_FD: u64 = 16
+priv const PS_ERROR: u64 = 24
+
+// What a task waits for.
+priv const PS_READ: u64 = 0
+priv const PS_WRITE: u64 = 1
+priv const PS_ACCEPT: u64 = 2
+
+priv const PS_AGAIN: i64 = -35
+
+/// Blocks have even addresses, so an odd key is a socket.
+priv fn pause_socket_key(fd: u64, way: u64) -> u64 { (fd * 4 + way) * 2 + 1 }
+priv fn pause_is_socket(key: u64) -> bool { key % 2 == 1 }
+
+// ---- The kernel queue ----
+
+priv fn pause_queue_open() -> i32 {
+    provide { std.os.KqueueSys } {
+        let q = try { std.os.KqueueSys.kqueue()? } catch { std.os.Errno { .. } => -1 }
+        assert q >= 0
+        // This event has number 0 and no key. It ends a wait.
+        let added = pause_change(q, std.os.Kevent64.change(0, std.os.EVFILT_USER, std.os.EV_ADD | std.os.EV_CLEAR, 0))
+        assert added
+        q
+    }
+}
+
+priv fn pause_queue_close(q: i32) { provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(q)) } }
+
+priv fn pause_change(q: i32, change: std.os.Kevent64) -> bool {
+    provide { std.os.KqueueSys } {
+        let receipt = std.os.Kevent64.zero()
+        let n = try { std.os.KqueueSys.kevent64_one(q, change, 1, mut receipt, 1, std.os.KEVENT_FLAG_ERROR_EVENTS, Option.None)? } catch { std.os.Errno { .. } => 1 }
+        n == 0 || (receipt.flags & std.os.EV_ERROR) != 0 && receipt.data == 0
+    }
+}
+
+/// Asks for one report when the socket of `key` is ready. False if the system refuses.
+priv fn pause_watch(q: i32, key: u64) -> bool {
+    let at = key / 2
+    let filter = if at % 4 == PS_WRITE { std.os.EVFILT_WRITE } else { std.os.EVFILT_READ }
+    pause_change(q, std.os.Kevent64.change(at / 4, filter, std.os.EV_ADD | std.os.EV_ONESHOT, key))
+}
+
+/// Ends the wait of the thread that waits for sockets, if there is one. Call with the state locked.
+priv fn pause_poke(mut h: PauseState) {
+    if !h.polling || h.poked { return }
+    h.poked = true
+    let e = std.os.Kevent64.change(0, std.os.EVFILT_USER, 0, 0)
+    e.fflags = std.os.NOTE_TRIGGER
+    let _ = pause_change(h.queue, e)
+}
+
+/// The keys of the sockets that are ready. Waits for one until the time `until`, or without a limit if
+/// that is 0. With `now` it does not wait.
+@inline(never)
+priv fn pause_poll(q: i32, until: u64, now: bool) -> Vec<u64> {
+    let events = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] }
+    let time = std.perf.now_ns()
+    let left = if now || until != 0 && until <= time { 0 } else { until - (if until == 0 { 0 } else { time }) }
+    let limit: Option<std.os.Timespec> = if until == 0 && !now { Option.None } else { Option.Some(std.os.Timespec { sec: (left / 1000000000).to_i64(), nsec: (left % 1000000000).to_i64() }) }
+    let found: Vec<u64> = []
+    provide { std.os.KqueueSys } {
+        // One call reports up to 64. If it does, ask again without waiting, so that no socket has to wait
+        // for the next look.
+        for _ in 0..64 {
+            let n = try { std.os.KqueueSys.kevent64_64(q, Option.None, 0, mut events, 64, 0, limit)?.to_u64() } catch { std.os.Errno { .. } => 0u64 }
+            for i in 0..n { if events.items[i].udata != 0 { found.push(events.items[i].udata) } }
+            if n < 64 { break }
+            limit = Option.Some(std.os.Timespec { sec: 0, nsec: 0 })
+        }
+    }
+    found
+}
+
+/// Makes one task ready for each socket.
+priv fn pause_found(mut h: PauseState, bell: u64, found: Vec<u64>) {
+    for key in found {
+        pause_wake_socket(mut h, bell, key)
+        // More tasks wait. A listener asks again after the woken task has accepted: until then the
+        // same connection would be reported to one task after another.
+        if key / 2 % 4 != PS_ACCEPT && h.waiters.contains(key) { let _ = pause_watch(h.queue, key) }
+    }
+}
+
+priv fn pause_wake_socket(mut h: PauseState, bell: u64, key: u64) {
+    if pause_pop(mut h.waiters, key) is Option.Some(task) {
+        h.socket_waits = h.socket_waits - 1
+        let w = h.waits[task]
+        h.waits[task] = PauseWait { saved: 0, key: 0, turn: 0 }
+        pause_add_ready(mut h, bell, PauseJob { task, saved: w.saved })
+    }
+}
+
+// ---- Calls that do not wait. They return a negative error number, and `PS_AGAIN` if they would wait ----
+
+priv fn pause_fd(block: u64) -> i32 { pw_load(block + PS_FD).to_i32() }
+
+/// A block for the socket `fd`, with the same state as `near`.
+priv fn pause_socket_block(near: u64, fd: i32) -> u64 {
+    let block = pause_block(pw_load(near + PB_STATE), pw_load(near + PB_BELL))
+    std.rt.atomic_store_at<u64>(block + PS_FD, fd.to_u64(), Ordering.SeqCst)
+    block
+}
+
+@inline(never)
+priv fn pausing_key(block: u64, way: u64) -> u64 { pause_socket_key(pw_load(block + PS_FD), way) }
+
+@inline(never)
+priv fn pausing_try_accept(block: u64) -> i64 {
+    provide { std.os.Libc } {
+        let listener = std.os.from_raw(pause_fd(block))
+        let got: i64 = loop {
+            let n: i64 = try { std.os.into_raw(move std.os.accept_nonblocking(listener)?).to_i64() } catch { std.os.Errno { code } => -code.to_i64() }
+            // This client has already gone. The listener is fine.
+            if n != -(std.os.EINVAL.to_i64()) && n != -(std.os.ECONNABORTED.to_i64()) { break n }
+            if pause_closed(block) { break n }
+        }
+        let _ = std.os.into_raw(move listener)
+        if got != PS_AGAIN { pause_accept_next(block) }
+        got
+    }
+}
+
+/// Lets the next task that waits on this listener try.
+priv fn pause_accept_next(block: u64) {
+    let key = pause_socket_key(pw_load(block + PS_FD), PS_ACCEPT)
+    pause_with_state(pw_load(block + PB_STATE), { mut h => if h.waiters.contains(key) { let _ = pause_watch(h.queue, key) } })
+}
+
+@inline(never)
+priv fn pausing_try_read(block: u64, cell: u64) -> i64 {
+    provide { std.os.Libc } {
+        let fd = std.os.from_raw(pause_fd(block))
+        let bytes = std.rt.cell_load_at<Vec<u8>>(cell)
+        let n: i64 = try { std.os.recv(fd, mut bytes)?.to_i64() } catch { std.os.Errno { code } => -code.to_i64() }
+        std.rt.cell_store_at<Vec<u8>>(cell, move bytes)
+        let _ = std.os.into_raw(move fd)
+        n
+    }
+}
+
+@inline(never)
+priv fn pausing_try_write(block: u64, cell: u64, from: u64, to: u64) -> i64 {
+    provide { std.os.Libc } {
+        let fd = std.os.from_raw(pause_fd(block))
+        let bytes = std.rt.cell_load_at<Vec<u8>>(cell)
+        let n: i64 = try { std.os.send(fd, bytes[from..to])?.to_i64() } catch { std.os.Errno { code } => -code.to_i64() }
+        std.rt.cell_store_at<Vec<u8>>(cell, move bytes)
+        let _ = std.os.into_raw(move fd)
+        n
+    }
+}
+
+/// The socket, or a negative error number. The connection may still be on its way.
+@inline(never)
+priv fn pausing_start_connect(port: u16) -> i64 {
+    provide { std.os.Libc } {
+        try {
+            match move std.os.tcp_connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001), port))? {
+                .Connected { fd } => std.os.into_raw(move fd).to_i64(),
+                .InProgress { fd } => std.os.into_raw(move fd).to_i64(),
+            }
+        } catch { std.os.Errno { code } => -code.to_i64() }
+    }
+}
+
+@inline(never)
+priv fn pausing_end_connect(fd: i64) -> i64 {
+    provide { std.os.Libc } {
+        let own = std.os.from_raw(fd.to_i32())
+        let code: i64 = try { std.os.tcp_connect_finish(own)?; 0i64 } catch { std.os.Errno { code } => code.to_i64() }
+        if code == 0 { let _ = std.os.into_raw(move own) } else { std.os.close_quiet(move own) }
+        -code
+    }
+}
+
+// A buffer can't be lent to a function that pauses. So it stays in a cell, and only the address of the
+// cell is kept across pauses.
+
+@inline(never)
+priv fn pausing_boxed(move bytes: Vec<u8>) -> u64 {
+    let cell = std.rt.cont_block_alloc(std.mem.size_of<Vec<u8>>())
+    std.rt.cell_store_at<Vec<u8>>(cell, move bytes)
+    cell
+}
+
+@inline(never)
+priv fn pause_unboxed(cell: u64, used: u64, error: i64) -> std.pausing.Chunk {
+    let bytes = std.rt.cell_load_at<Vec<u8>>(cell)
+    std.rt.cont_block_free(cell, std.mem.size_of<Vec<u8>>())
+    std.pausing.Chunk { bytes, used, error: error.to_i32() }
+}
+
+@inline(never)
+priv fn pausing_limit(ms: u64) -> u64 { if ms == 0 { 0 } else { pausing_after_ms(ms) } }
+
+// ---- What a task may call ----
+
+/// The next connection. `None` once the listener has been stopped, or after an error, which
+/// [[std.pausing.Listener.last_error]] tells.
+@inline(never)
+pub fn std.pausing.pausing_accept(e: std.pausing.Entry) -> Option<std.pausing.Conn> { pausing_accept_at(e.block) }
+
+@inline(never)
+priv fn pausing_accept_at(block: u64) -> Option<std.pausing.Conn> {
+    let fd = pausing_accept_fd(block)
+    pause_accepted(block, fd)
+}
+
+@inline(never)
+priv fn pausing_accept_fd(block: u64) -> i64 {
+    loop {
+        if pause_closed(block) { return -1 }
+        let fd = pausing_try_accept(block)
+        if fd != PS_AGAIN { return fd }
+        pausing_wait(pausing_key(block, PS_ACCEPT), block, 0)
+    }
+}
+
+@inline(never)
+priv fn pause_accepted(block: u64, fd: i64) -> Option<std.pausing.Conn> {
+    if fd >= 0 { return Option.Some(std.pausing.Conn.at(pause_socket_block(block, fd.to_i32()))) }
+    if !pause_closed(block) { std.rt.atomic_store_at<u64>(block + PS_ERROR, (-fd).to_u64(), Ordering.SeqCst) }
+    Option.None
+}
+
+/// Connects to `port`. `None` if that failed.
+@inline(never)
+pub fn std.pausing.pausing_connect(net: std.pausing.Net, port: u16) -> Option<std.pausing.Conn> { pausing_connect_at(net.block, port) }
+
+@inline(never)
+priv fn pausing_connect_at(near: u64, port: u16) -> Option<std.pausing.Conn> {
+    let fd = pausing_connect_fd(near, port)
+    pause_connected(near, fd)
+}
+
+@inline(never)
+priv fn pausing_connect_fd(near: u64, port: u16) -> i64 {
+    // macOS can give a client the same port number that it is connecting to, and then fails with
+    // EINVAL. Another socket gets another number.
+    let tries: u64 = 0
+    while tries < 5 {
+        let fd = pausing_start_connect(port)
+        if fd < 0 && fd != -22 { return fd }
+        if fd >= 0 {
+            pausing_wait(pausing_write_key(fd), near, 0)
+            let ended = pausing_end_connect(fd)
+            if ended == 0 { return fd }
+            if ended != -22 { return ended }
+        }
+        tries = tries + 1
+    }
+    -22
+}
+
+@inline(never)
+priv fn pausing_write_key(fd: i64) -> u64 { pause_socket_key(fd.to_u64(), PS_WRITE) }
+
+@inline(never)
+priv fn pause_connected(near: u64, fd: i64) -> Option<std.pausing.Conn> {
+    if fd >= 0 { Option.Some(std.pausing.Conn.at(pause_socket_block(near, fd.to_i32()))) } else { Option.None }
+}
+
+/// Reads what has arrived into `bytes`, up to its length, and gives it back. With `ms` other than 0, it
+/// ends with [[std.pausing.TIMED_OUT]] if nothing arrives within that time.
+@inline(never)
+pub fn std.pausing.pausing_read(c: std.pausing.Conn, move bytes: Vec<u8>, ms: u64) -> std.pausing.Chunk { pausing_read_at(c.block, move bytes, ms) }
+
+@inline(never)
+priv fn pausing_read_at(block: u64, move bytes: Vec<u8>, ms: u64) -> std.pausing.Chunk {
+    let cell = pausing_boxed(move bytes)
+    let n = pausing_read_cell(block, cell, pausing_limit(ms))
+    pause_read_result(cell, n)
+}
+
+@inline(never)
+priv fn pause_read_result(cell: u64, n: i64) -> std.pausing.Chunk { if n >= 0 { pause_unboxed(cell, n.to_u64(), 0) } else { pause_unboxed(cell, 0, -n) } }
+
+@inline(never)
+priv fn pausing_read_cell(block: u64, cell: u64, deadline: u64) -> i64 {
+    loop {
+        let n = pausing_try_read(block, cell)
+        if n != PS_AGAIN { return n }
+        if pause_past(deadline) { return -60 }
+        pausing_wait(pausing_key(block, PS_READ), block, deadline)
+    }
+}
+
+/// Writes the first `count` of `bytes`, and gives them back. `ms` is as in [[std.pausing.pausing_read]],
+/// but for the whole write.
+@inline(never)
+pub fn std.pausing.pausing_write(c: std.pausing.Conn, move bytes: Vec<u8>, count: u64, ms: u64) -> std.pausing.Chunk { pausing_write_at(c.block, move bytes, count, ms) }
+
+@inline(never)
+priv fn pausing_write_at(block: u64, move bytes: Vec<u8>, count: u64, ms: u64) -> std.pausing.Chunk {
+    let cell = pausing_boxed(move bytes)
+    let error = pausing_write_cell(block, cell, count, pausing_limit(ms))
+    pause_unboxed(cell, if error == 0 { count } else { 0 }, error)
+}
+
+@inline(never)
+priv fn pausing_write_cell(block: u64, cell: u64, count: u64, deadline: u64) -> i64 {
+    let sent: u64 = 0
+    while sent < count {
+        let n = pausing_try_write(block, cell, sent, count)
+        if n >= 0 { sent = sent + n.to_u64() }
+        else if n != PS_AGAIN { return -n }
+        else if pause_past(deadline) { return 60 }
+        else { pausing_wait(pausing_key(block, PS_WRITE), block, deadline) }
+    }
+    0
+}
+
+/// Tells the other side that no more data will come. Reading still works.
+pub fn std.pausing.Conn.end_writing(c: std.pausing.Conn) {
+    provide { std.os.Libc } {
+        let fd = std.os.from_raw(pause_fd(c.block))
+        try { std.os.shutdown_write(fd)? } catch { std.os.Errno { .. } => {} }
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+pub fn std.pausing.Conn.close(c: std.pausing.Conn) {
+    provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(pause_fd(c.block))) }
+    std.rt.cont_block_free(c.block, PB_BYTES)
+}
+
+/// Makes every waiting and later `pausing_accept` return `None`.
+pub fn std.pausing.Entry.stop(e: std.pausing.Entry) {
+    let key = pause_socket_key(pw_load(e.block + PS_FD), PS_ACCEPT)
+    let bell = pw_load(e.block + PB_BELL)
+    pause_with_state(pw_load(e.block + PB_STATE), { mut h =>
+        std.rt.atomic_store_at<u64>(e.block + PB_CLOSED, 1, Ordering.SeqCst)
+        while h.waiters.contains(key) { pause_wake_socket(mut h, bell, key) }
+    })
+}
+
+// ---- What the program calls ----
+
+/// Listens on `port`, or on a free port that the system picks if `port` is 0.
+pub fn std.pausing.Hub.listen(hub: std.pausing.Hub, port: u16) -> std.pausing.Listener fails { std.os.Errno } {
+    provide { std.os.Libc } {
+        let fd = std.os.tcp_listen(0x7F000001, port, 1024)?
+        errdefer std.os.close_quiet(move fd)
+        std.os.set_nonblocking(fd)?
+        std.pausing.Listener { block: pause_socket_block(hub.net, std.os.into_raw(move fd)) }
+    }
+}
+
+pub fn std.pausing.Listener.entry(l: std.pausing.Listener) -> std.pausing.Entry { std.pausing.Entry { block: l.block } }
+
+pub fn std.pausing.Listener.port(l: std.pausing.Listener) -> u16 fails { std.os.Errno } {
+    provide { std.os.Libc } {
+        let fd = std.os.from_raw(pause_fd(l.block))
+        defer { let _ = std.os.into_raw(move fd) }
+        std.os.port_of(fd)?
+    }
+}
+
+/// The error number of the last `accept` that failed, or 0.
+pub fn std.pausing.Listener.last_error(l: std.pausing.Listener) -> i32 { pw_load(l.block + PS_ERROR).to_i32() }
+
+pub fn std.pausing.Listener.release(move l: std.pausing.Listener) {
+    let std.pausing.Listener { block } = move l
+    std.pausing.Conn.close(std.pausing.Conn { block })
+}

@@ -1,0 +1,82 @@
+namespace fibers3
+
+extern service Fib {
+    fn spawn(kind: u32) -> u32 = "fib_spawn";
+    fn run() = "fib_run";
+    fn worker() -> u32 = "fib_worker";
+    fn yield_now() = "fib_yield";
+    fn sleep_ms(ms: u64) = "fib_sleep_ms";
+    fn lock() = "fib_lock";
+    fn unlock() = "fib_unlock";
+    fn thread_lock() = "fib_thread_lock";
+    fn thread_unlock() = "fib_thread_unlock";
+    fn send(v: u64) = "fib_send";
+    fn recv() -> u64 = "fib_recv";
+    fn total() -> u64 = "fib_total";
+    fn set_total(v: u64) = "fib_set_total";
+    fn peak_mb() -> u64 = "fib_peak_mb";
+}
+
+/// Adds 1 to a shared total 500 times, pausing between the read and the write.
+fn add(kind: u32) needs { Fib } {
+    for _ in 0..500 {
+        if kind == 1 { Fib.thread_lock() }
+        if kind == 2 { Fib.lock() }
+        let v = Fib.total()
+        Fib.yield_now()
+        Fib.set_total(v + 1)
+        if kind == 1 { Fib.thread_unlock() }
+        if kind == 2 { Fib.unlock() }
+    }
+}
+
+/// Whether a Blood Mutex still knows its holder after the holder changes thread.
+fn owner() needs { Fib } {
+    let m = std.sync.Mutex.new<u64>(0)
+    let code = m.with { mut _v =>
+        let home = Fib.worker()
+        let before = m.is_held_by_current_task()
+        let tries: u64 = 0
+        while Fib.worker() == home && tries < 100000 { Fib.yield_now(); tries = tries + 1 }
+        let moved = Fib.worker() != home
+        (if before { 100u64 } else { 0u64 }) + (if moved { 10u64 } else { 0u64 }) + (if m.is_held_by_current_task() { 1u64 } else { 0u64 })
+    }
+    let _ = std.sync.Mutex.into_inner(move m)
+    Fib.set_total(code)
+}
+
+@export("blood_fiber_main")
+pub fn fiber_main(id: u32, kind: u32) needs { Fib } {
+    if kind <= 2 { add(kind) }
+    if kind == 3 {
+        if id == 0 {
+            let sum: u64 = 0
+            for _ in 0..100000 { sum = sum + Fib.recv() }
+            Fib.set_total(sum)
+        } else {
+            for i in 0..25000 { Fib.send(i) }
+        }
+    }
+    if kind == 4 { Fib.sleep_ms(100) }
+    if kind == 5 { owner() }
+}
+
+fn pool_sleep(n: u64) needs { std.tasks.Tasks } {
+    let items: Vec<u64> = Vec.filled<u64>(n, 100)
+    let _ = std.tasks.par_map(items, { ms => { std.tasks.sleep(std.time.millis(ms.to_i64())) ?? (); 0u64 } })
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Fib } {
+        let a = std.os.args()
+        let kind = std.num.parse_u32(a[0])?
+        let n = std.num.parse_u64(a[1])?
+        let t = std.perf.now_ns()
+        if kind == 9 { pool_sleep(n) } else {
+            for _ in 0..n { let _ = Fib.spawn(kind) }
+            Fib.run()
+        }
+        let ms = (std.perf.now_ns() - t) / 1000000
+        std.sys.Stdio.eprintln("total ${Fib.total()}, $ms ms, peak memory ${Fib.peak_mb()} MB")
+    }
+}

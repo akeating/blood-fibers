@@ -1,0 +1,86 @@
+/// A lock that a fiber can hold while it pauses. Fibers that want it wait without stopping the others.
+namespace fibers
+
+/// Holds a value that one fiber at a time can use. For the fibers of one `run`, not for other threads.
+///
+/// `std.sync.Mutex` is not built for this: it records its holder by thread, and fibers share one.
+pub linear struct Mutex<T> {
+    // The value is here while the lock is free. The holder takes it out and puts it back.
+    priv value: std.sync.Channel<T>,
+    // The holder's `Fib.current()`, or 0 while the lock is free.
+    priv owner: std.sync.Atomic<u32>,
+    priv key: u64,
+}
+
+pub fn Mutex.new<T: ?Discard + std.Portable>(move value: T) -> Mutex<T> needs { Fib } {
+    let slot = std.sync.Channel.new<T>(1)
+    put_back(slot, move value)
+    Mutex<T> { value: move slot, owner: std.sync.Atomic.new(0u32), key: Fib.new_keys(1) }
+}
+
+/// Lends the value to `body`, waiting for the lock first. `body` can pause. Fibers get the lock in the
+/// order they asked for it. Traps if this fiber already holds it.
+@inline
+pub fn Mutex.with<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex<T>, body: (mut T) -> R from { body } fails E) -> R needs { Fib } fails E {
+    let _ = acquire(m.owner, m.key, NEVER)
+    defer let_go(m.owner, m.key)
+    let value = take_out(m.value)
+    defer put_back(m.value, move value)
+    body(mut value)?
+}
+
+/// Like `with`, but returns None without calling `body` if the lock isn't free within `ms` milliseconds.
+@inline
+pub fn Mutex.with_within<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex<T>, ms: u64, body: (mut T) -> R from { body } fails E) -> Option<R> needs { Fib } fails E {
+    if !acquire(m.owner, m.key, Fib.deadline(ms)) { return .None }
+    defer let_go(m.owner, m.key)
+    let value = take_out(m.value)
+    defer put_back(m.value, move value)
+    .Some(body(mut value)?)
+}
+
+/// Ends the lock and returns its value.
+pub fn Mutex.into_inner<T: ?Discard + std.Portable>(move m: Mutex<T>) -> T needs { Fib } {
+    let Mutex { value: slot, .. } = move m
+    let value = take_out(slot)
+    std.sync.Channel.close_drain(move slot, left_over)
+    value
+}
+
+/// Returns whether this fiber now holds the lock. False means the deadline passed.
+fn acquire(owner: std.sync.Atomic<u32>, key: u64, deadline: u64) -> bool needs { Fib } {
+    let me = Fib.current()
+    let (holder, free) = owner.compare_exchange(0, me, .SeqCst, .SeqCst)
+    if free { return true }
+    // Waiting here would never end.
+    assert holder != me
+    // `let_go` makes this fiber the owner before waking it.
+    Fib.wait(key, deadline) == 1
+}
+
+fn let_go(owner: std.sync.Atomic<u32>, key: u64) needs { Fib } { owner.store(Fib.wake_one(key), .SeqCst) }
+
+fn take_out<T: ?Discard + std.Portable>(slot: std.sync.Channel<T>) -> T {
+    loop {
+        match move slot.try_recv() {
+            .Ok(value) => return value
+            // Only the holder gets here, so the value is always present.
+            .Err(_) => { assert false; continue }
+        }
+    }
+}
+
+fn put_back<T: ?Discard + std.Portable>(slot: std.sync.Channel<T>, move value: T) needs { Fib } {
+    match move slot.try_send(move value) {
+        .Ok(_) => {}
+        // Only the holder gets here, so there is always room.
+        .Err(e) => match move e {
+            .Full { item } => left_over(move item)
+            .Closed { item } => left_over(move item)
+        }
+    }
+}
+
+/// Ends the program: the lock and its value don't match, which should never happen. `broken` doesn't
+/// return. The call after it is there because a value that might be `linear` can't just be dropped.
+fn left_over<T: ?Discard>(move value: T) needs { Fib } { Fib.broken(); left_over(move value) }

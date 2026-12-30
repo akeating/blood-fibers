@@ -1,0 +1,62 @@
+/// Workers that wait on one channel: which one a job wakes.
+namespace demo
+
+test "a pool of many workers does every small job once" {
+    provide { std.tasks.FiberTasks } {
+        for workers in [1u64, 3, 40, 1000] { assert small_jobs(workers, 20000, 0) == 200010000 }
+    }
+}
+
+test "workers whose waits end by a time limit miss no job" {
+    provide { std.tasks.FiberTasks } {
+        for workers in [2u64, 40, 400] { assert small_jobs(workers, 20000, 20000) == 200010000 }
+    }
+}
+
+/// Whether `count` returns at least 9 tenths of `all` in one of 10 attempts. When other programs or tests use the CPUs,
+/// a pool can start on a few threads, and it stays there. The next attempt makes a new pool.
+fn once(all: u64, count: || -> u64) -> bool {
+    for _ in 0..10 { if count() * 10 >= all * 9 { return true } }
+    false
+}
+
+test "jobs go to workers on threads that have nothing to do" {
+    provide { std.tasks.FiberTasks, ThreadId } {
+        // One thread is left out, because it sends the jobs.
+        let jobs = std.num.min(std.tasks.Tasks.width() - 1, 5)
+        if jobs < 2 { return }
+        // When the longest waiting worker was woken, only about 20 of 60 jobs had a thread of their own.
+        assert once(jobs * 12, || spread(300, jobs, 12, 0))
+        assert once(jobs * 12, || {
+            let fresh = 0u64
+            for _ in 0..12 { fresh = fresh + spread(300, jobs, 1, 0) }
+            fresh
+        })
+    }
+}
+
+test "jobs go past the threads that have long ones" {
+    provide { std.tasks.FiberTasks, ThreadId } {
+        if std.tasks.Tasks.width() < 8 { return }
+        assert once(3 * 12, || spread(1000, 3, 12, 4))
+    }
+}
+
+/// With so many channels, some of them share a list in the scheduler.
+test "a message wakes the task that waits on its own channel" {
+    provide { std.tasks.FiberTasks } {
+        let right = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(6000, 6000, { i =>
+            let ch: std.sync.Channel<u64> = std.sync.Channel.new(1)
+            scope {
+                let t = fork { try { ch.recv()? } catch { _ => 0 } }
+                // By now most of the tasks wait.
+                pause_ms(40)
+                let _ = ch.send(i + 1)
+                if std.tasks.Task.join_ok(move t) == i + 1 { let _ = right.fetch_add(1, .SeqCst) }
+            }
+            std.sync.Channel.release(move ch)
+        })
+        assert right.load(.SeqCst) == 6000
+    }
+}

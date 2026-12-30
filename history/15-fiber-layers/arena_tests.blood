@@ -1,0 +1,43 @@
+namespace fibers
+
+test "an arena in use is noticed, on every thread" {
+    let wrong = std.sync.Atomic.new<u64>(0)
+    provide { Fib, std.tasks.PoolTasks } {
+        run_on(4, 16) { i =>
+            for n in 0..500 {
+                if Fib.arena_in_use() != 0 { let _ = wrong.fetch_add(1, .SeqCst) }
+                provide { std.mem.Arena } {
+                    let xs = std.slice.new<u64>(1 + n % 40, i.to_u64())
+                    if Fib.arena_in_use() != 1 || xs[0] != i.to_u64() { let _ = wrong.fetch_add(1, .SeqCst) }
+                }
+                Fib.yield_now()
+            }
+        }
+    }
+    assert wrong.load(.SeqCst) == 0
+}
+
+test "arenas between pauses are allowed, also larger than the thread's block" {
+    let wrong = std.sync.Atomic.new<u64>(0)
+    provide { Fib, std.tasks.PoolTasks } {
+        run_shared(4, 32) { i =>
+            for n in 0u64..200 {
+                provide { std.mem.Arena } {
+                    let size = if n % 50 == 0 { 400000 } else { 1 + n * 7 % 300 }
+                    let xs = std.slice.new<u64>(size, i.to_u64() + n)
+                    if xs[size - 1] != i.to_u64() + n { let _ = wrong.fetch_add(1, .SeqCst) }
+                }
+                Fib.yield_now()
+            }
+        }
+    }
+    assert wrong.load(.SeqCst) == 0
+}
+
+test "a run can start inside an arena" {
+    provide { Fib, std.tasks.PoolTasks, std.mem.Arena } {
+        let xs = std.slice.new<u64>(100, 5)
+        run_on(2, 10) { _ => for _ in 0..20 { Fib.yield_now() } }
+        assert xs[99] == 5
+    }
+}

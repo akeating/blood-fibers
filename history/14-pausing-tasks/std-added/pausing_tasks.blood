@@ -1,0 +1,515 @@
+/// Tasks that pause instead of blocking their thread, with channels and sleep. Written in Blood; the
+/// compiler of experiment 13 does the pausing.
+///
+/// A task is a call of one function, whose name must start with `pausing_`. So must every function
+/// that calls a `pausing_` function from here.
+///
+/// The compiler does not know that the result of an ordinary call holds no address in the stack, and
+/// refuses to keep it across a pause, unless it is a `bool`. Get it from a function of your own whose
+/// name starts with `pausing_`. Safe Blood values never hold such an address.
+namespace std.sync;
+
+/// The function of a run, and the value that every task gets a clone of. Each thread has its own.
+priv struct PauseBody<C> { run: fn(move C, u64) -> (), shared: C }
+
+/// A task: its number, and its saved run, or 0 before it starts.
+@derive(Copy) priv struct PauseJob { task: u64, saved: u64 }
+
+/// What a waiting task waits for. `key` is 0 while it does not wait, or waits only for a time. An even
+/// key is the address of a count in a channel's block. An odd one is made by [[pause_socket_key]].
+/// `turn` changes with every wait, so that a timer for an earlier wait is ignored.
+@derive(Copy) priv struct PauseWait { saved: u64, key: u64, turn: u64 }
+
+priv struct PauseState {
+    ready: std.VecDeque<PauseJob>,
+    /// Tasks `unstarted..count` have not started.
+    unstarted: u64,
+    count: u64,
+    /// One entry for each task.
+    waits: Vec<PauseWait>,
+    /// The tasks waiting on each key, longest first.
+    waiters: std.Map<u64, std.VecDeque<u64>>,
+    /// `(MAX - time, task, turn)`, so that the earliest comes first.
+    timers: std.BinaryHeap<(u64, u64, u64)>,
+    turn: u64,
+    running: u64,
+    live: u64,
+    /// Threads that sleep, and have not been told to look for work.
+    idle: u64,
+    stuck: bool,
+    /// The kernel queue that reports sockets that are ready.
+    queue: i32,
+    /// Tasks that wait for a socket.
+    socket_waits: u64,
+    /// Whether a thread waits on `queue`, and whether it has been told to stop.
+    polling: bool,
+    poked: bool,
+    /// When `queue` was last looked at.
+    looked: u64,
+}
+
+/// Holds the tasks of one [[Hub.run]] at a time, and the channels between them.
+pub linear struct std.pausing.Hub { priv state: Shared<Mutex<PauseState>>, priv bell: Shared<Semaphore>, priv net: u64 }
+
+/// Every task that was left waited for another one. Their saved runs are freed, but not the owned values
+/// in them, such as strings. Release the hub after this: it can't run again.
+@derive(std.Eq, std.Show, Copy) pub struct std.pausing.Stuck { pub waiting: u64 }
+
+/// Owns a channel. Release it after the run.
+pub linear struct std.pausing.Channel<T> { priv inner: Channel<T>, priv block: u64 }
+
+/// A channel's address, for tasks. It may be copied and kept across pauses. It does not keep the channel
+/// alive: using it after [[std.pausing.Channel.release]] is not detected. If `T` does not copy, neither
+/// does its port: write `.clone()`.
+@derive(Copy) pub struct std.pausing.Port<T> { priv block: u64 }
+
+// A channel's block. `ITEMS` and `ROOM` count what can be claimed: items to receive, and free places.
+// The word after each counts the tasks waiting for it, so that a wake without waiters needs no lock.
+priv const PB_STATE: u64 = 0
+priv const PB_BELL: u64 = 8
+priv const PB_CHANNEL: u64 = 16
+priv const PB_ITEMS: u64 = 24
+priv const PB_ROOM: u64 = 40
+priv const PB_CLOSED: u64 = 56
+priv const PB_BYTES: u64 = 64
+
+priv fn pw_load(at: u64) -> u64 { std.rt.atomic_load_at<u64>(at, Ordering.SeqCst) }
+priv fn pw_add(at: u64, n: u64) { let _ = std.rt.atomic_fetch_add_at<u64>(at, n, Ordering.SeqCst) }
+priv fn pw_sub(at: u64, n: u64) { let _ = std.rt.atomic_fetch_sub_at<u64>(at, n, Ordering.SeqCst) }
+
+/// Runs `f` with the state at `ptr`, which a live [[Hub]] owns.
+@inline
+priv fn pause_with_state<R>(ptr: u64, f: |mut PauseState| -> R from { f }) -> R {
+    let s = Shared<Mutex<PauseState>> { ptr }
+    let r = Shared.with_mutex(s, f)
+    let _ = shared_unwrap_ptr(move s)
+    r
+}
+
+priv fn pause_ring(bell: u64, n: u64) {
+    let s = Shared<Semaphore> { ptr: bell }
+    Shared.with(s, { b => b.release(n) })
+    let _ = shared_unwrap_ptr(move s)
+}
+
+/// Adds a job, and wakes a thread for it: one that sleeps, or else the one that waits for sockets.
+/// Call with the state locked.
+priv fn pause_add_ready(mut h: PauseState, bell: u64, job: PauseJob) {
+    h.ready.push_back(job)
+    if h.idle > 0 { h.idle = h.idle - 1; pause_ring(bell, 1) } else { pause_poke(mut h) }
+}
+
+/// Makes up to `most` of the tasks waiting for the count at `key` ready. Call after changing it.
+@inline(never)
+priv fn pause_wake(block: u64, key: u64, most: u64) {
+    if pw_load(key + 8) == 0 { return }
+    let bell = pw_load(block + PB_BELL)
+    pause_with_state(pw_load(block + PB_STATE), { mut h =>
+        for _ in 0..most {
+            if pause_pop(mut h.waiters, key) is Option.Some(task) {
+                pw_sub(key + 8, 1)
+                let w = h.waits[task]
+                h.waits[task] = PauseWait { saved: 0, key: 0, turn: 0 }
+                pause_add_ready(mut h, bell, PauseJob { task, saved: w.saved })
+            } else { break }
+        }
+    })
+}
+
+priv fn pause_pop(mut m: std.Map<u64, std.VecDeque<u64>>, key: u64) -> Option<u64> {
+    let q = m.remove(key) ?? return Option.None
+    let first = q.pop_front()
+    if !q.is_empty() { m.insert(key, move q) }
+    first
+}
+
+// ---- What a task may call ----
+
+/// Pauses until there is something to claim at `key`, a count in the channel's `block`, or until the
+/// time `deadline`. 0 stands for neither. It may return early, so the functions below call it in a loop.
+@inline(never)
+priv fn pausing_wait(key: u64, block: u64, deadline: u64) { std.rt.pause_leaf_for(key, block, deadline) }
+
+/// Lets other tasks run first. Call it regularly in a long calculation.
+@inline(never)
+pub fn std.pausing.pausing_yield() { pausing_wait(0, 0, 0) }
+
+@inline(never)
+pub fn std.pausing.pausing_sleep_ms(ms: u64) { pausing_wait(0, 0, pausing_after_ms(ms)) }
+
+@inline(never)
+priv fn pausing_after_ms(ms: u64) -> u64 { std.perf.now_ns() + ms * 1000000 }
+
+// These pass on the number of the block, because the compiler can't save every `Port`. What follows a
+// pause is one call of an ordinary function, because the compiler also saves values that are only made
+// after the pause, and can't save all of them.
+
+/// The next item, or `None` once the channel is closed and empty.
+@inline(never)
+pub fn std.pausing.pausing_recv<T: std.Portable>(p: std.pausing.Port<T>) -> Option<T> { pausing_recv_at<T>(p.block) }
+
+@inline(never)
+priv fn pausing_recv_at<T: std.Portable>(block: u64) -> Option<T> {
+    let got = pausing_claim(block, PB_ITEMS, 0)
+    pause_taken<T>(block, got)
+}
+
+/// The next item, unless none arrives within `ms`.
+@inline(never)
+pub fn std.pausing.pausing_recv_within<T: std.Portable>(p: std.pausing.Port<T>, ms: u64) -> std.Result<T, RecvTimeoutError> {
+    pausing_recv_until<T>(p.block, pausing_after_ms(ms))
+}
+
+@inline(never)
+priv fn pausing_recv_until<T: std.Portable>(block: u64, deadline: u64) -> std.Result<T, RecvTimeoutError> {
+    let got = pausing_claim(block, PB_ITEMS, deadline)
+    pause_taken_in_time<T>(block, got)
+}
+
+/// Adds an item, waiting for room. Gives it back if the channel is closed.
+@inline(never)
+pub fn std.pausing.pausing_send<T: std.Portable>(p: std.pausing.Port<T>, move item: T) -> std.Result<(), T> {
+    pausing_send_at<T>(p.block, move item)
+}
+
+@inline(never)
+priv fn pausing_send_at<T: std.Portable>(block: u64, move item: T) -> std.Result<(), T> {
+    let _ = pausing_claim(block, PB_ROOM, 0)
+    pause_put<T>(block, move item)
+}
+
+/// Waits until it can take one from the count at `block + count`. False if the channel is closed and
+/// the count is 0, or after the time `deadline`.
+// The compiler refuses to keep the result of an ordinary call across a pause unless it is a `bool`.
+// So this function holds only its parameters and `bool`s.
+@inline(never)
+priv fn pausing_claim(block: u64, count: u64, deadline: u64) -> bool {
+    loop {
+        // Look before trying: a closed channel gets no more items, so a failed try is then final.
+        let closed = pause_closed(block)
+        if pause_claim(block + count) { return true }
+        if closed || pause_past(deadline) { return false }
+        pausing_wait(block + count, block, deadline)
+    }
+}
+
+/// No more items may be sent. Tasks still receive what is in the channel.
+pub fn std.pausing.Port.close<T: std.Portable>(p: std.pausing.Port<T>) {
+    let _ = chan_close_edge<T>(pw_load(p.block + PB_CHANNEL))
+    std.rt.atomic_store_at<u64>(p.block + PB_CLOSED, 1, Ordering.SeqCst)
+    pause_wake(p.block, p.block + PB_ITEMS, std.u64.MAX)
+    pause_wake(p.block, p.block + PB_ROOM, std.u64.MAX)
+}
+
+priv fn pause_closed(block: u64) -> bool { pw_load(block + PB_CLOSED) != 0 }
+priv fn pause_past(deadline: u64) -> bool { deadline != 0 && std.perf.now_ns() >= deadline }
+
+/// Takes one from the count at `at`, unless it is 0.
+priv fn pause_claim(at: u64) -> bool {
+    let n = pw_load(at)
+    while n > 0 {
+        let (was, ok) = std.rt.atomic_cas_at<u64>(at, n, n - 1, Ordering.SeqCst, Ordering.SeqCst)
+        if ok { return true }
+        n = was
+    }
+    false
+}
+
+@inline(never)
+priv fn pause_taken<T: std.Portable>(block: u64, got: bool) -> Option<T> { if got { Option.Some(pause_take<T>(block)) } else { Option.None } }
+
+@inline(never)
+priv fn pause_taken_in_time<T: std.Portable>(block: u64, got: bool) -> std.Result<T, RecvTimeoutError> {
+    if got { return std.Result<T, RecvTimeoutError>.Ok(pause_take<T>(block)) }
+    std.Result<T, RecvTimeoutError>.Err(if pause_closed(block) { RecvTimeoutError.Closed } else { RecvTimeoutError.Timeout })
+}
+
+/// Takes the item that this task claimed. Senders add an item before they count it, so it is there.
+priv fn pause_take<T: std.Portable>(block: u64) -> T {
+    loop {
+        if move chan_try_recv_ptr<T>(pw_load(block + PB_CHANNEL)) is std.Result.Ok(item) {
+            pw_add(block + PB_ROOM, 1)
+            pause_wake(block, block + PB_ROOM, 1)
+            return item
+        }
+    }
+}
+
+@inline(never)
+priv fn pause_put<T: std.Portable>(block: u64, move item: T) -> std.Result<(), T> {
+    match move chan_try_send_ptr<T>(pw_load(block + PB_CHANNEL), move item) {
+        .Ok(_) => {
+            pw_add(block + PB_ITEMS, 1)
+            pause_wake(block, block + PB_ITEMS, 1)
+            std.Result<(), T>.Ok(())
+        }
+        .Err(e) => match move e { .Full { item } => std.Result<(), T>.Err(item), .Closed { item } => std.Result<(), T>.Err(item) }
+    }
+}
+
+// ---- What the program calls ----
+
+pub fn std.pausing.Hub.new() -> std.pausing.Hub {
+    let queue = pause_queue_open()
+    let state = Shared.new_mutex(PauseState {
+        ready: std.VecDeque.new(), unstarted: 0, count: 0, waits: [], waiters: std.Map.new(), timers: std.BinaryHeap.new(),
+        turn: 0, running: 0, live: 0, idle: 0, stuck: false, queue, socket_waits: 0, polling: false, poked: false, looked: 0,
+    })
+    let bell = Shared.new(Semaphore.new(0))
+    let net = pause_block(state.ptr, bell.ptr)
+    std.pausing.Hub { state, bell, net }
+}
+
+pub fn std.pausing.Hub.release(move hub: std.pausing.Hub) {
+    let std.pausing.Hub { state, bell, net } = move hub
+    pause_queue_close(pause_with_state(state.ptr, { mut h => h.queue }))
+    std.rt.cont_block_free(net, PB_BYTES)
+    Shared.release_mutex(move state)
+    Shared.release(move bell)
+}
+
+/// For tasks that connect or make channels. It is valid until the hub is released.
+pub fn std.pausing.Hub.net(hub: std.pausing.Hub) -> std.pausing.Net { std.pausing.Net { block: hub.net } }
+
+/// A block of zeros with the addresses of the state and the bell.
+priv fn pause_block(state: u64, bell: u64) -> u64 {
+    let block = std.rt.cont_block_alloc(PB_BYTES)
+    for i in 0..PB_BYTES / 8 { std.rt.atomic_store_at<u64>(block + i * 8, 0, Ordering.SeqCst) }
+    std.rt.atomic_store_at<u64>(block + PB_STATE, state, Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(block + PB_BELL, bell, Ordering.SeqCst)
+    block
+}
+
+/// A channel that holds up to `room` items, for tasks of `hub`. Release it before the hub.
+pub fn std.pausing.Hub.channel<T: std.Portable>(hub: std.pausing.Hub, room: u64) -> std.pausing.Channel<T> { pause_channel<T>(hub.net, room) }
+
+priv fn pause_channel<T: std.Portable>(near: u64, room: u64) -> std.pausing.Channel<T> {
+    assert room > 0
+    let inner = Channel.unbounded<T>()
+    let block = pause_block(pw_load(near + PB_STATE), pw_load(near + PB_BELL))
+    std.rt.atomic_store_at<u64>(block + PB_CHANNEL, inner.ptr, Ordering.SeqCst)
+    std.rt.atomic_store_at<u64>(block + PB_ROOM, room, Ordering.SeqCst)
+    std.pausing.Channel.of(move inner, block)
+}
+
+priv fn std.pausing.Channel.of<T: std.Portable>(move inner: Channel<T>, block: u64) -> std.pausing.Channel<T> { std.pausing.Channel<T> { inner, block } }
+
+priv fn pause_channel_at<T: std.Portable>(block: u64) -> Channel<T> { Channel<T> { ptr: pw_load(block + PB_CHANNEL) } }
+
+priv fn pause_channel_ptr<T: ?Discard>(move c: Channel<T>) -> u64 = @intrinsic("atomic_into_inner");
+
+/// A channel made by a task. End it with [[std.pausing.Port.release]] when no task uses it any more.
+@inline(never)
+pub fn std.pausing.pausing_channel<T: std.Portable>(net: std.pausing.Net, room: u64) -> std.pausing.Port<T> {
+    let std.pausing.Channel { inner, block } = pause_channel<T>(net.block, room)
+    let _ = pause_channel_ptr(move inner)
+    std.pausing.Port<T> { block }
+}
+
+/// Frees a channel made by [[std.pausing.pausing_channel]] and the items left in it.
+pub fn std.pausing.Port.release<T: std.Portable>(p: std.pausing.Port<T>) {
+    std.pausing.Channel.release(move std.pausing.Channel.of(move pause_channel_at<T>(p.block), p.block))
+}
+
+pub fn std.pausing.Channel.port<T: std.Portable>(c: std.pausing.Channel<T>) -> std.pausing.Port<T> { std.pausing.Port<T> { block: c.block } }
+
+/// The next item, or `None` if there is none now. For the program, between runs.
+pub fn std.pausing.Channel.try_recv<T: std.Portable>(c: std.pausing.Channel<T>) -> Option<T> {
+    if pause_claim(c.block + PB_ITEMS) { Option.Some(pause_take<T>(c.block)) } else { Option.None }
+}
+
+/// Frees the channel and the items left in it.
+pub fn std.pausing.Channel.release<T: std.Portable>(move c: std.pausing.Channel<T>) {
+    let std.pausing.Channel { inner, block } = move c
+    Channel.release(move inner)
+    std.rt.cont_block_free(block, PB_BYTES)
+}
+
+/// Runs `body(shared, 0)` to `body(shared, count - 1)` as tasks on `threads` threads, and returns when
+/// all have ended. A task may continue on another thread after a pause.
+pub fn std.pausing.Hub.run<C: std.Clone + std.Portable + std.Shareable>(
+    hub: std.pausing.Hub, threads: u64, count: u64, body: fn(move C, u64) -> (), shared: C,
+) needs { std.tasks.Tasks } fails { std.pausing.Stuck } {
+    assert threads > 0 && threads <= std.tasks.Tasks.width()
+    let (state, bell) = (hub.state.ptr, hub.bell.ptr)
+    pause_with_state(state, { mut h =>
+        assert h.live == 0
+        h.unstarted = 0
+        h.count = count
+        h.live = count
+        h.waits = Vec.filled(count, PauseWait { saved: 0, key: 0, turn: 0 })
+    })
+    // A function value can't be shared between threads, because it might own captured data. A plain
+    // function has none. So each thread gets a copy in a cell of its own.
+    let bytes = std.mem.size_of<PauseBody<C>>()
+    let cells: Vec<u64> = []
+    for _ in 0..threads {
+        let cell = std.rt.cont_block_alloc(bytes)
+        std.rt.cell_store_at<PauseBody<C>>(cell, PauseBody<C> { run: body, shared: shared.clone() })
+        cells.push(cell)
+    }
+    scope {
+        let others: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for t in 1..threads { let cell = cells[t]; others.push(fork { pause_worker<C>(state, bell, cell) }) }
+        pause_worker<C>(state, bell, cells[0])
+        for t in move others { std.tasks.Task.join_ok(move t) }
+    }
+    for cell in cells {
+        let _ = std.rt.cell_load_at<PauseBody<C>>(cell)
+        std.rt.cont_block_free(cell, bytes)
+    }
+    let waiting = pause_with_state(state, { mut h =>
+        if h.stuck { for w in h.waits { if w.saved != 0 { std.rt.pause_forget(w.saved) } } }
+        if h.stuck { h.live } else { 0 }
+    })
+    if waiting > 0 { fail std.pausing.Stuck { waiting } }
+}
+
+priv enum PauseStep { Run { job: PauseJob }, Sleep { until: u64 }, Poll { until: u64, queue: i32 }, End }
+
+/// Starts a job or goes on with it, until it pauses or ends. Returns the saved run, or 0 at the end.
+@inline(never)
+priv fn pause_run_job<C: std.Clone + std.Portable + std.Shareable>(cell: u64, zeros: u64, next: PauseJob) -> u64 {
+    std.rt.pause_before(next.saved)
+    // Loading an owned value empties the cell, so put it back.
+    let PauseBody { run, shared } = std.rt.cell_load_at<PauseBody<C>>(cell)
+    // A resumed run has its own values. It ignores its parameters and does not free them, so it gets a
+    // value of zeros that owns nothing. A clone would not be freed.
+    let mine = if next.saved == 0 { shared.clone() } else { std.rt.cell_load_at<C>(zeros) }
+    std.rt.cell_store_at<PauseBody<C>>(cell, PauseBody<C> { run, shared })
+    run(move mine, next.task)
+    std.rt.pause_after(next.saved)
+}
+
+@inline(never)
+priv fn pause_worker<C: std.Clone + std.Portable + std.Shareable>(state: u64, bell: u64, cell: u64) {
+    let zeros = std.rt.cont_block_alloc(std.mem.size_of<C>() + 8)
+    for i in 0..std.mem.size_of<C>() / 8 + 1 { std.rt.cell_store_at<u64>(zeros + i * 8, 0) }
+    let job = PauseJob { task: 0, saved: 0 }
+    let ran = false
+    while true {
+        let step = pause_with_state(state, { mut h =>
+            if ran { pause_file(mut h, bell, job) }
+            pause_next(mut h, bell)
+        })
+        ran = false
+        match step {
+            .Run { job: next } => {
+                job = PauseJob { task: next.task, saved: pause_run_job<C>(cell, zeros, next) }
+                ran = true
+            }
+            .Sleep { until } => pause_sleep(state, bell, until)
+            .Poll { until, queue } => {
+                let found = pause_poll(queue, until, false)
+                pause_with_state(state, { mut h =>
+                    h.polling = false
+                    pause_found(mut h, bell, found)
+                })
+            }
+            .End => break
+        }
+    }
+    std.rt.cont_block_free(zeros, std.mem.size_of<C>() + 8)
+}
+
+/// Files a job that just returned: it ended (`saved` 0), or it is ready, or it waits.
+priv fn pause_file(mut h: PauseState, bell: u64, job: PauseJob) {
+    h.running = h.running - 1
+    if job.saved == 0 { h.live = h.live - 1; return }
+    let (key, block, deadline) = std.rt.pause_reason(job.saved)
+    if key == 0 && deadline == 0 { pause_add_ready(mut h, bell, job); return }
+    if key != 0 {
+        if pause_is_socket(key) {
+            // The queue also reports a socket that is ready already, so nothing is missed.
+            if pause_closed(block) || !pause_watch(h.queue, key) { pause_add_ready(mut h, bell, job); return }
+            h.socket_waits = h.socket_waits + 1
+        } else {
+            // Count this waiter, then look again. A sender adds first and then looks for waiters. So one of
+            // the two sees the other, and no wake is missed.
+            pw_add(key + 8, 1)
+            if pw_load(key) != 0 || pause_closed(block) { pw_sub(key + 8, 1); pause_add_ready(mut h, bell, job); return }
+        }
+        let q = h.waiters.remove(key) ?? std.VecDeque.new()
+        q.push_back(job.task)
+        h.waiters.insert(key, move q)
+    }
+    h.turn = h.turn + 1
+    h.waits[job.task] = PauseWait { saved: job.saved, key, turn: h.turn }
+    if deadline != 0 {
+        // No need to wake a sleeping thread for an earlier timer. This thread calls `pause_next` right
+        // after, and sleeps until that time or runs a job that had already woken another thread.
+        h.timers.push((std.u64.MAX - deadline, job.task, h.turn))
+    }
+}
+
+/// Makes the tasks whose time has come ready. Returns when the next one is due, or 0.
+priv fn pause_due(mut h: PauseState, bell: u64) -> u64 {
+    while h.timers.peek_cloned() is Option.Some(t) {
+        let (left, task, turn) = t
+        let at = std.u64.MAX - left
+        let w = h.waits[task]
+        let current = w.turn == turn && w.saved != 0
+        if current && at > std.perf.now_ns() { return at }
+        let _ = h.timers.pop()
+        if current {
+            if w.key != 0 {
+                if pause_is_socket(w.key) { h.socket_waits = h.socket_waits - 1 } else { pw_sub(w.key + 8, 1) }
+                let q = h.waiters.remove(w.key) ?? std.VecDeque.new()
+                let rest: std.VecDeque<u64> = std.VecDeque.new()
+                while q.pop_front() is Option.Some(other) { if other != task { rest.push_back(other) } }
+                if !rest.is_empty() { h.waiters.insert(w.key, move rest) }
+            }
+            h.waits[task] = PauseWait { saved: 0, key: 0, turn: 0 }
+            pause_add_ready(mut h, bell, PauseJob { task, saved: w.saved })
+        }
+    }
+    0
+}
+
+priv fn pause_next(mut h: PauseState, bell: u64) -> PauseStep {
+    let due = pause_due(mut h, bell)
+    // If a thread is free, it waits for the sockets. Otherwise look at them now and then. A thread that
+    // stops waiting for them to run a job needs no replacement here: adding the job woke a sleeping one.
+    if h.socket_waits > 0 && !h.polling && h.ready.len() + h.count - h.unstarted > 0 {
+        let now = std.perf.now_ns()
+        if now - h.looked > 100000 { h.looked = now; pause_found(mut h, bell, pause_poll(h.queue, 0, true)) }
+    }
+    if h.unstarted < h.count {
+        h.running = h.running + 1
+        h.unstarted = h.unstarted + 1
+        return PauseStep.Run { job: PauseJob { task: h.unstarted - 1, saved: 0 } }
+    }
+    if h.ready.pop_front() is Option.Some(job) { h.running = h.running + 1; return PauseStep.Run { job } }
+    if h.live > 0 && h.running == 0 && due == 0 && h.socket_waits == 0 { h.stuck = true }
+    if h.live == 0 || h.stuck {
+        if h.idle > 0 { pause_ring(bell, h.idle); h.idle = 0 }
+        pause_poke(mut h)
+        return PauseStep.End
+    }
+    if h.socket_waits > 0 && !h.polling {
+        h.polling = true
+        h.poked = false
+        return PauseStep.Poll { until: due, queue: h.queue }
+    }
+    h.idle = h.idle + 1
+    PauseStep.Sleep { until: due }
+}
+
+/// Sleeps until another thread rings, or until the time `until` if it is not 0.
+priv fn pause_sleep(state: u64, bell: u64, until: u64) {
+    let s = Shared<Semaphore> { ptr: bell }
+    let now = std.perf.now_ns()
+    let rung = Shared.with(s, { b =>
+        if until == 0 { b.acquire(1); true }
+        else if until > now { b.acquire_timeout(1, std.time.nanos(until - now)) }
+        else { b.try_acquire(1) }
+    })
+    if !rung {
+        // Someone may have rung since. Then that ring counted this thread already, so take it.
+        pause_with_state(state, { mut h =>
+            let late = Shared.with(s, { b => b.try_acquire(1) })
+            if !late { h.idle = h.idle - 1 }
+        })
+    }
+    let _ = shared_unwrap_ptr(move s)
+}

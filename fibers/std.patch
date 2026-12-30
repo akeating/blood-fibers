@@ -1,0 +1,1441 @@
+--- a/os/net.blood
++++ b/os/net.blood
+@@ -353,9 +353,9 @@
+ 
+ /// Whether a socket wait has to come back from the kernel now and then: the pool needs this thread's
+ /// next `std.rt.pool_block_hint()` (`std.rt.pool_host_wait_slice_ns()`), or the calling task runs in
+-/// a scope, which may be cancelled meanwhile.
++/// a scope, which may be cancelled meanwhile, or the caller is a fiber, whose thread runs others meanwhile.
+ priv fn std.net_wait_is_sliced() -> bool {
+-    std.rt.pool_host_wait_slice_ns() != 0 || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
++    std.rt.fiber_sched() != 0 || std.rt.pool_host_wait_slice_ns() != 0 || std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_NONE
+ }
+ 
+ /// How long the next kernel wait of a call that began to wait at `began_ns` may last, `0` for as long
+@@ -389,21 +389,32 @@
+     if std.os.target() is .Windows {
+         fail std.os.Errno { code: std.os.ENOSYS }
+     }
+-    let pool_ns = if began_ns is .Some(_) { std.rt.pool_host_wait_slice_ns() } else { 0 }
++    let on_fiber = std.rt.fiber_sched() != 0
++    // A cancel wakes a fiber, so its wait needs no slices.
++    let whole = on_fiber && began_ns is .Some(_) && {
++        let left = match end_ns { .Some(end) => std.os.remaining_ms(end, std.rt.monotonic_ns()), .None => -1 }
++        if left == 0 { return .Some(false) }
++        std.rt.fiber_wait_fd_cancel(raw, (events & std.os.POLLOUT) != 0, if left < 0 { std.u64.MAX } else { left.to_u64() * 1000000 })
++    }
++    let pool_ns = if began_ns is .Some(_) && !on_fiber { std.rt.pool_host_wait_slice_ns() } else { 0 }
+     let slice_ns = match began_ns {
+-        .Some(began) => std.net_wait_slice_ns(began, pool_ns)?,
+-        .None => 0,
++        .Some(began) if !whole => std.net_wait_slice_ns(began, pool_ns)?,
++        _ => 0,
+     }
+     let left = match end_ns {
+         .Some(end) => std.os.remaining_ms(end, std.rt.monotonic_ns()),
+         .None => -1,
+     }
+-    if left == 0 { return .Some(false) }
+-    let step = if slice_ns == 0 {
++    if left == 0 && !whole { return .Some(false) }
++    let step = if whole { 0 } else if slice_ns == 0 {
+         left
+     } else {
+         let cap = std.sys.poll_timeout_ms(.Some(slice_ns))
+         if left < 0 || left > cap { cap } else { left }
++    }
++    if on_fiber && !whole {
++        std.rt.fiber_wait_fd(raw, (events & std.os.POLLOUT) != 0, if step < 0 { std.u64.MAX } else { step.to_u64() * 1000000 })
++        step = 0
+     }
+     let got: std.os.Attempt<i32> = {
+         let pfd: std.os.PollBatch = std.os.poll_batch(raw, events)
+--- a/rt/futex.blood
++++ b/rt/futex.blood
+@@ -480,5 +480,10 @@
+ @inline
+ @overflow(trap)
+ pub fn park_u32_timeout(addr: u64, expected: u32, timeout_ns: u64, min_last_now: u64 = 0u64) {
++    let s = fiber_sched()
++    if s != 0 {
++        let _ = det_sched_dispatch(DET_OP_PARK_TIMEOUT, s, addr, expected.to_u64(), timeout_ns)
++        return
++    }
+     park_u32_timeout_since(addr, expected, timeout_ns, min_last_now)
+ }
+--- a/rt/mem.blood
++++ b/rt/mem.blood
+@@ -224,6 +224,11 @@
+ pub const ROOT_HOT_TBL_BASE: u64 = 264u64;
+ pub const ROOT_HOT_TBL_BUMP: u64 = 272u64;
+ pub const ROOT_HOT_TBL_FREE: u64 = 280u64;
++/// What the threads that run fibers share (`std/rt/fiber.blood`), 0 until the first one.
++pub const ROOT_FIBER_TEAM: u64 = 288
++/// How many threads have run one fiber for a whole time slice and have not changed turns since. Compiled loops
++/// read it (`compiler/llvm/fiber_check.blood`).
++pub const ROOT_FIBER_DUE: u64 = 304
+ pub const ROOT_HOT_DLADDR_FP: u64 = 296u64;
+ /// Lazily resolved `ntdll.dll` `NtSetInformationFile` entry point (`std/os/win_fd_table.blood`,
+ /// `std/sys/pal/win/fs.blood`), initialized once under `ROOT_WIN_NT_STATE` (`0` when unavailable).
+@@ -371,7 +376,7 @@
+ /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
+ /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
+ /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
+-/// Reserved slots in the 512-byte `RtTls` (words 31..45; words 46..63 are free):
++/// Reserved slots in the 512-byte `RtTls` (words 31..46; words 47..63 are free):
+ /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
+ /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
+ /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
+@@ -436,6 +441,9 @@
+ /// (`ST_PREEMPT`) on the global root pool page (word 43), or `0` when not attached to a global
+ /// pool slot.
+ pub const TLS_PREEMPT_PTR: u64 = 344u64;
++/// Not 0 when this thread has run one fiber for a whole time slice (`std/rt/fiber.blood`). The monitor thread
++/// writes it.
++pub const TLS_FIBER_DUE: u64 = 368
+ /// Steps held back by active nested `@budget(max_steps: ...)` frames in export-unwinding modes
+ /// (`Library`, `HostExport`, `Shared`; word 44), saved in export-frame slot 7 so trap unwind
+ /// restores unspent outer steps without refunding steps consumed inside the trapped frame.
+@@ -1026,21 +1034,21 @@
+                 addr, busy, rollback, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
+             );
+         };
+-        std.rt.wake_all_u32_raw(addr);
++        std.rt.wake_all_u32(addr);
+         return ONCE_COMMIT_TRAP_BIT | trap
+     }
+     if prev_trap != 0u64 { rt_store_u64(tls, TLS_JOB_TRAP_CODE, prev_trap) };
+     let done: u32 = done_raw;
+     if mode == ONCE_COMMIT_STORE {
+         std.rt.atomic_store_at<u32>(addr, done, std.sync.Ordering.Release);
+-        std.rt.wake_all_u32_raw(addr);
++        std.rt.wake_all_u32(addr);
+         ONCE_COMMIT_OK
+     } else if mode == ONCE_COMMIT_CAS {
+         let (prev, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(
+             addr, busy, done, std.sync.Ordering.Release, std.sync.Ordering.Acquire,
+         );
+         rt_store_u64(out_a, 8u64, prev.to_u64());
+-        std.rt.wake_all_u32_raw(addr);
++        std.rt.wake_all_u32(addr);
+         if ok { ONCE_COMMIT_OK } else { ONCE_COMMIT_SWEPT }
+     } else {
+         let (_, ok): (u32, bool) = std.rt.atomic_cas_at<u32>(
+@@ -1048,7 +1056,7 @@
+         );
+         if !ok {
+             std.rt.atomic_store_at<u32>(addr, done | extra_mask, std.sync.Ordering.Release);
+-            std.rt.wake_all_u32_raw(addr);
++            std.rt.wake_all_u32(addr);
+         };
+         ONCE_COMMIT_OK
+     }
+--- a/rt/sync.blood
++++ b/rt/sync.blood
+@@ -554,6 +554,8 @@
+ /// Untagged (`0`) ids belong to deterministic/VM-fiber or custom `Tasks` layers.
+ pub const TASK_ID_SCHED_POOL: u64 = 0x4000_0000_0000_0000u64;
+ pub const TASK_ID_SCHED_BLOCKING: u64 = 0x8000_0000_0000_0000u64;
++/// A task of [[std.tasks.FiberTasks]].
++pub const TASK_ID_SCHED_FIBER: u64 = 0xC000_0000_0000_0000u64;
+ pub const TASK_ID_SCHED_MASK: u64 = 0xC000_0000_0000_0000u64;
+ pub const TASK_ID_ADDR_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFFu64;
+ pub const RUN_FRAME_PREV: u64 = 0u64;
+@@ -9461,10 +9463,11 @@
+ /// (`std.perf.steps() != 0`), on WASM, and when the hook slot is not installed.
+ /// `RT_PROCESS_BOUNDARIES` treats this frame as VM-pure so pure tests stay on VM fibers, and the
+ /// indirect hook keeps single-threaded binaries from pulling in the pool closure. Non-blocking
+-/// callers skip it.
++/// callers skip it. A fiber gets [[block_token_none]] too: others on its thread run until it continues, and
++/// they could give the token back first.
+ @overflow(trap)
+ pub fn enter_blocking(kind: BlockKind) -> BlockToken {
+-    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return block_token_none() }
++    if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 || fiber_sched() != 0u64 { return block_token_none() }
+     let out = BlockTokenOut {}
+     let out_a = block_token_out_addr(out)
+     let tok = enter_blocking_into(kind, out_a)
+@@ -9746,6 +9749,8 @@
+         pool_wait(live, cell, 1)
+     } else if tag == TASK_ID_SCHED_BLOCKING {
+         blocking_wait(live, cell, 1u64);
++    } else if fiber_sched() != 0 {
++        fiber_wait_end(live, cell)
+     } else {
+         rt_trap(TRAP_REQUIRES_VIOLATION, 0u64);
+         return ()
+@@ -10531,6 +10536,10 @@
+ /// shrink), so the `0..width` scan below always agrees with [[pool_slot]] on slot ownership.
+ @overflow(wrap)
+ priv fn scope_unwind_wait(page: u64, live: u64, blk_scope: bool) {
++    if fiber_sched() != 0 {
++        fiber_unwind(live)
++        if (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0 { return }
++    }
+     let my_tid: u64 = pool_tid();
+     let is_blk: bool = (tls_get(TLS_FLAGS) & BLK_WORKER_BIT) != 0u64;
+     let self_blk: u64 = if is_blk { 1u64 } else { 0u64 };
+@@ -10917,6 +10926,7 @@
+ @c_fn("blood_rt_scope_unwind")
+ @overflow(wrap)
+ pub fn scope_unwind(stop: u64) {
++    fiber_check_trap()
+     tls_set(TLS_PENDING_BOX, 0u64);
+     tls_set(TLS_PENDING_DROP, 0u64);
+     tls_clear_dispatch_words()
+@@ -10943,9 +10953,11 @@
+         }
+         unwind_tls_boxes(target_depth);
+         unwind_cleanups(target_depth);
++        if head == 0 && fiber_sched() != 0 { fiber_unwind(0) }
+         return ()
+     }
+     scope_unwind_with(stop, page)
++    if rt_state_get(STATE_ACTIVE_SCOPE) == 0 && fiber_sched() != 0 { fiber_unwind(0) }
+ }
+ 
+ /// Lock-free count of live (non-tombstone) jobs in `page`'s injector ring. Writers under
+--- a/rt/wait_line.blood
++++ b/rt/wait_line.blood
+@@ -1445,7 +1445,7 @@
+             if wake_bell {
+                 let bell_a: u64 = round_a + WAIT_ROUND_BELL
+                 let _ = atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst)
+-                wake_one_u32_raw(bell_a)
++                wake_one_u32(bell_a)
+                 if retire_wake {
+                     let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
+                 } else {
+@@ -1458,7 +1458,7 @@
+                             let (up, uok): (u64, bool) = atomic_cas_at<u64>(round_a, u, un, std.sync.Ordering.SeqCst, std.sync.Ordering.Acquire)
+                             if !uok { continue(up) }
+                             let _ = atomic_fetch_add_at<u32>(bell_a, 1u32, std.sync.Ordering.SeqCst)
+-                            wake_one_u32_raw(bell_a)
++                            wake_one_u32(bell_a)
+                             let _ = atomic_fetch_sub_at<u64>(round_a, WAIT_FIRING_REF_ONE, std.sync.Ordering.AcqRel)
+                             break
+                         }
+@@ -1503,10 +1503,10 @@
+ pub fn wait_flag_notify_commit_uc(state_a: u64, wake_a: u64, line_a: u64, lock_a: u64) {
+     let prev: u32 = atomic_fetch_or_at<u32>(state_a, WAIT_FLAG_STATE_SET, std.sync.Ordering.SeqCst)
+     if (prev & WAIT_FLAG_STATE_SET) != 0u32 { return }
+-    wake_all_u32_raw(state_a)
++    wake_all_u32(state_a)
+     if (prev & WAIT_FLAG_STATE_HAS_WAKE) != 0u32 {
+         let _ = atomic_fetch_add_at<u32>(wake_a, 1u32, std.sync.Ordering.SeqCst)
+-        wake_all_u32_raw(wake_a)
++        wake_all_u32(wake_a)
+     }
+     if (prev & WAIT_FLAG_STATE_HAS_LINE) == 0u32 { return }
+     let (lc0, lwon0): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
+--- a/sync/atomic.blood
++++ b/sync/atomic.blood
+@@ -97,9 +97,31 @@
+ pub fn std.rt.park_u32_raw(addr: u64, expected: u32) = @intrinsic("park_u32");
+ pub fn std.rt.wake_one_u32_raw(addr: u64) = @intrinsic("wake_one_u32");
+ pub fn std.rt.wake_all_u32_raw(addr: u64) = @intrinsic("wake_all_u32");
+-@inline pub fn std.rt.park_u32(addr: u64, expected: u32) { std.rt.park_u32_raw(addr, expected) }
+-@inline pub fn std.rt.wake_one_u32(addr: u64) { std.rt.wake_one_u32_raw(addr) }
+-@inline pub fn std.rt.wake_all_u32(addr: u64) { std.rt.wake_all_u32_raw(addr) }
++/// On a thread that runs fibers `park_u32` pauses a fiber ([[std.rt.fiber_sched]]). The wakes reach fibers from
++/// any thread. The fence puts the caller's change of the word before the look for fibers that wait on it.
++@inline pub fn std.rt.park_u32(addr: u64, expected: u32) {
++    let s = std.rt.fiber_sched()
++    if s == 0 { std.rt.park_u32_raw(addr, expected) }
++    else { let _ = std.rt.det_sched_dispatch(std.rt.DET_OP_PARK, s, addr, expected.to_u64(), 0) }
++}
++@inline pub fn std.rt.wake_one_u32(addr: u64) {
++    std.sync.fence(.SeqCst)
++    let team = std.rt.fiber_team()
++    if team == 0 || std.rt.det_sched_dispatch(std.rt.DET_OP_WAKE_ONE, team, addr, 0, 0) == 0 { std.rt.wake_one_u32_raw(addr) }
++}
++/// Wakes one waiter when any of them will do. With fibers, it is one whose thread has the least to run, and one that
++/// has waited longer can be passed over.
++@inline pub fn std.rt.wake_any_u32(addr: u64) {
++    std.sync.fence(.SeqCst)
++    let team = std.rt.fiber_team()
++    if team == 0 || std.rt.det_sched_dispatch(std.rt.DET_OP_WAKE_ONE, team, addr, 1, 0) == 0 { std.rt.wake_one_u32_raw(addr) }
++}
++@inline pub fn std.rt.wake_all_u32(addr: u64) {
++    std.sync.fence(.SeqCst)
++    let team = std.rt.fiber_team()
++    if team != 0 { let _ = std.rt.det_sched_dispatch(std.rt.DET_OP_WAKE_ALL, team, addr, 0, 0) }
++    std.rt.wake_all_u32_raw(addr)
++}
+ pub fn std.rt.cell_load_at<T: ?Discard>(addr: u64) -> T = @intrinsic("cell_load_at");
+ pub fn std.rt.rt_slice_mut_at<T>(addr: u64) -> [T] = @intrinsic("rt_slice_mut_at");
+ pub fn std.rt.cell_store_at<T: ?Discard>(addr: u64, move val: T) = @intrinsic("cell_store_at");
+--- a/sync/channel.blood
++++ b/sync/channel.blood
+@@ -98,7 +98,7 @@
+ /// - Receivers: `recv` pops optimistically and touches `wake_pending` only on its slow path
+ ///   (load `not_empty` seq, `fetch_add` `CHAN_WAKE_PARK_INC` SeqCst, re-check, park, and `defer`
+ ///   `fetch_sub` `CHAN_WAKE_PARK_INC`). A send loads `wake_pending` (`Acquire`) after pushing; `0`
+-///   skips the slow path, while a non-zero count bumps `not_empty` and calls `wake_one_u32` (or
++///   skips the slow path, while a non-zero count bumps `not_empty` and calls `wake_any_u32` (or
+ ///   `wake_all_u32` on close) instead of waking every idle receiver.
+ /// - Senders: `full_wake_pending` (`fwp`) uses the exact same packed word (starts at `0`, idle;
+ ///   bit 0 = locked-path spinner; bits 1..31 = parked-sender count). A bounded `send` pushes
+@@ -530,7 +530,7 @@
+         let _ = std.rt.atomic_fetch_add_at<u32>(a.ne, 1, Ordering.Release);
+         if prev >= CHAN_WAKE_PARK_INC {
+             let _ = std.rt.atomic_fetch_add_at<u32>(a.wc, 1, Ordering.Relaxed);
+-            std.rt.wake_one_u32(a.ne);
++            std.rt.wake_any_u32(a.ne);
+         }
+     }
+ }
+@@ -566,7 +566,7 @@
+         let prev: u32 = std.rt.atomic_fetch_sub_at<u32>(word, CHAN_WAKE_PARK_INC, Ordering.AcqRel);
+         if prev >= (CHAN_WAKE_PARK_INC << 1u32) {
+             let _ = std.rt.atomic_fetch_add_at<u32>(seq_word, 1u32, Ordering.Release);
+-            std.rt.wake_one_u32_raw(seq_word);
++            std.rt.wake_one_u32(seq_word);
+         }
+     }
+ }
+@@ -801,7 +801,7 @@
+ /// pool page reports effective target `> 1` (mirroring `pool_target_on`).
+ @inline
+ priv fn chan_can_spin() -> bool {
+-    if std.perf.steps() != 0 || std.os.target_os() == 3 { return false }
++    if std.perf.steps() != 0 || std.os.target_os() == 3 || std.rt.fiber_sched() != 0 { return false }
+     let cpus = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_CPUS), Ordering.Relaxed);
+     if cpus == 1 { return false }
+     let page = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), Ordering.Relaxed);
+--- a/sync/mutex.blood
++++ b/sync/mutex.blood
+@@ -137,7 +137,12 @@
+ }
+ 
+ /// Non-zero unique per-OS-thread ID from `current_tid` (the VM answers the running fiber's id).
+-@inline priv fn mutex_os_tid() -> u64 = @intrinsic("current_tid");
++@inline priv fn mutex_thread_tid() -> u64 = @intrinsic("current_tid");
++/// The running fiber's id, or the thread's outside one, so two fibers of a thread are two owners.
++@inline priv fn mutex_os_tid() -> u64 {
++    let f = std.rt.fiber_id()
++    if f == 0 { mutex_thread_tid() } else { f }
++}
+ 
+ /// Owner ID for suspendable locks; returns [[mutex_os_tid]] today and will return the tagged
+ /// continuation `TLS_TASK_ID` once cooperative parking is wired.
+--- a/sys/dns.blood
++++ b/sys/dns.blood
+@@ -308,8 +308,9 @@
+ 
+ /// The machine's resolver via `getaddrinfo`. Calls `std.sys.wsa_ensure()` first on Windows and
+ /// frees the `addrinfo` list via `freeaddrinfo` on every exit path once `getaddrinfo` succeeds.
+-/// Brackets `getaddrinfo` with `std.rt.enter_blocking` / `std.rt.exit_blocking` on non-Wasm
+-/// targets so blocking DNS calls release their `PoolTasks` runnable slot.
++/// On a fiber, a helper thread calls `getaddrinfo` through [[std.rt.blocking]] and only that fiber waits.
++/// Elsewhere the call is bracketed with `std.rt.enter_blocking` / `std.rt.exit_blocking`, so that it releases
++/// its `PoolTasks` runnable slot. On Windows it is always bracketed.
+ pub layer std.sys.Dns.Live: std.sys.Dns {
+     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+         std.sys.dns_validate_host(host)?
+@@ -367,11 +368,11 @@
+             } catch {
+                 std.Malformed { .. } => fail std.sys.DnsError.InvalidHost { host: host.clone() },
+             }
+-            let tok: std.rt.BlockToken = dns_enter_blocking()
+-            defer std.rt.exit_blocking(tok)
+-            provide { std.sys.DnsSys } {
+-                std.sys.DnsSys.getaddrinfo(cnode, Option.None, hints, mut res)
+-            }
++            std.rt.blocking(|| {
++                provide { std.sys.DnsSys } {
++                    std.sys.DnsSys.getaddrinfo(cnode, Option.None, hints, mut res)
++                }
++            })
+         }
+         if rc != 0 {
+             fail std.sys.dns_error_of(host, rc)
+--- a/sys/fs/os.blood
++++ b/sys/fs/os.blood
+@@ -1171,27 +1171,26 @@
+ /// and [[std.sys.write_at_non_append_fd]]. `probe_append` checks each write's current flags
+ /// (`BorrowedFd.pwrite`); without it the caller has proved `fd` carries no `O_APPEND`
+ /// (`BorrowedFd.pwrite_non_append`). An empty write still asks the kernel, so a bad descriptor
+-/// refuses; a write that makes no progress fails `EIO`. Nonempty writes bracket the host loop
+-/// with `enter_blocking` / `exit_blocking`, after the range check so refused offsets and empty
+-/// writes never enter blocking.
++/// refuses; a write that makes no progress fails `EIO`. Nonempty writes run the host loop through
++/// [[std.rt.blocking]], after the range check, so refused offsets and empty writes do not.
+ priv fn write_at_host(fd: std.os.BorrowedFd, at: u64, bytes: [u8], probe_append: bool) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+     if at > std.sys.MAX_FILE_LEN || bytes.len > std.sys.MAX_FILE_LEN - at {
+         fail std.sys.io(std.sys.IoKind.Invalid, "")
+     };
+-    let tok = if bytes.len > 0u64 { fs_enter_blocking() } else { std.rt.block_token_none() };
+-    defer std.rt.exit_blocking(tok);
+-    try {
+-        let done: u64 = 0u64;
+-        loop {
+-            let rest: [u8] = bytes[done..bytes.len];
+-            let step: u64 = if probe_append { fd.pwrite(rest, at + done)? } else { fd.pwrite_non_append(rest, at + done)? };
+-            done += step;
+-            if done == bytes.len { break done };
+-            if step == 0u64 { fail std.os.Errno { code: std.os.EIO } };
++    fs_blocking_if(bytes.len > 0u64, || try {
++        try {
++            let done: u64 = 0u64;
++            loop {
++                let rest: [u8] = bytes[done..bytes.len];
++                let step: u64 = if probe_append { fd.pwrite(rest, at + done)? } else { fd.pwrite_non_append(rest, at + done)? };
++                done += step;
++                if done == bytes.len { break done };
++                if step == 0u64 { fail std.os.Errno { code: std.os.EIO } };
++            }
++        } catch {
++            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+         }
+-    } catch {
+-        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+-    }
++    })?
+ }
+ 
+ /// The bytes `std.os.SelfBuf` holds — the count `_NSGetExecutablePath` is offered. The call
+--- a/sys/fs/tree.blood
++++ b/sys/fs/tree.blood
+@@ -141,7 +141,7 @@
+ 
+ /// Like [[std.os.lock_file]] but waits for an exclusive lock instead of failing `EAGAIN` when
+ /// another holder has it: passes `FlockMode.Exclusive`, whose `std.os.flock` retries `EINTR`.
+-/// Brackets the blocking `flock` wait with `std.rt.enter_blocking(.Syscall)` on non-WASM targets.
++/// Makes the blocking `flock` call through [[std.rt.blocking]].
+ /// Same regular-file checks (`O_NOFOLLOW`, `fstat`) and descriptor cleanup on failure.
+ pub fn std.os.lock_file_blocking(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+     lock_file_with(path, std.os.FlockMode.Exclusive)?
+@@ -168,13 +168,11 @@
+         } else {
+             try {
+                 let blocks: bool = !(std.os.target() is .Wasm) && fs_flock_blocks(mode)
+-                let tok: std.rt.BlockToken = if blocks {
+-                    std.rt.enter_blocking(std.rt.BlockKind.Syscall)
++                if blocks {
++                    match std.rt.blocking(|| try std.os.flock(fd, mode)) { .Ok(_) => (), .Err(e) => fail e }
+                 } else {
+-                    std.rt.block_token_none()
++                    std.os.flock(fd, mode)?
+                 }
+-                defer std.rt.exit_blocking(tok)
+-                std.os.flock(fd, mode)?
+                 0
+             } catch {
+                 std.os.Errno { code } => code,
+--- a/sys/fs.blood
++++ b/sys/fs.blood
+@@ -464,14 +464,26 @@
+     }
+ }
+ 
+-priv fn fs_enter_blocking() -> std.rt.BlockToken {
+-    if std.os.target() is .Wasm {
+-        std.rt.block_token_none()
+-    } else {
+-        std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+-    }
++/// [[std.rt.blocking]] for a `body` whose failure comes back as a value: a closure here cannot name the failure.
++priv fn fs_blocking<R>(body: || -> Result<R, std.sys.IoError> from {}) -> R fails { std.sys.IoError } {
++    match std.rt.blocking(|| body()) { .Ok(value) => value, .Err(e) => fail e }
+ }
+ 
++/// Appends the whole file at `path` to `into`.
++priv fn fs_read_whole(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
++    fs_blocking(|| try {
++        let code: i32 = provide { std.os.Libc } { read_code(path, mut into) };
++        if code != 0 {
++            fail std.sys.io_of(code, path)
++        };
++    })?
++}
++
++/// [[fs_blocking]] when `blocks`, and otherwise a direct call.
++priv fn fs_blocking_if<R>(blocks: bool, body: || -> Result<R, std.sys.IoError> from {}) -> R fails { std.sys.IoError } {
++    match if blocks { std.rt.blocking(|| body()) } else { body() } { .Ok(value) => value, .Err(e) => fail e }
++}
++
+ /// True only for blocking flock modes; `RangeShared` and `RangeExclusive` use non-blocking
+ /// `F_OFD_SETLK` / `WIN_LOCKFILE_FAIL_IMMEDIATELY`.
+ priv fn fs_flock_blocks(how: std.os.FlockMode) -> bool {
+@@ -487,71 +499,96 @@
+     }
+ }
+ 
++priv fn fs_resolve_into(flavor: std.path.PathFlavor, base: str, path: str, mut out: str) fails { std.sys.IoError } {
++    fs_blocking(|| try { out = fs_resolve_walk(flavor, base, path)?; })?
++}
++
++/// The loop of [[std.sys.SystemFs]]'s `resolve`: one `readlink` per part of the path.
++priv fn fs_resolve_walk(flavor: std.path.PathFlavor, base: str, path: str) -> str fails { std.sys.IoError } {
++    let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
++    let need_dir = resolve_needs_dir_in(flavor, path)
++    loop {
++        match std.path.resolve_next(mut w) {
++            std.Option.None {} => break std.path.resolve_finish(w),
++            std.Option.Some { value: cand } => {
++                let step: LinkStep = try {
++                    match provide { std.os.Libc } { read_link_checked(cand)? } {
++                        LinkTarget.Text { value: link } => LinkStep.Link { target: link },
++                        LinkTarget.NonUtf8 => LinkStep.NonUtf8,
++                    }
++                } catch {
++                    std.os.Errno { code } => if code == std.os.EINVAL {
++                        LinkStep.Plain
++                    } else if code == std.os.ENOENT {
++                        LinkStep.Missing
++                    } else {
++                        fail std.sys.io_of(code, path)
++                    },
++                };
++                match step {
++                    .Link(link) => resolve_follow_link(mut w, link, path, mut need_dir)?,
++                    .NonUtf8 => fail std.sys.io(.Invalid, path),
++                    .Plain => if resolve_next_is_parent(w) || (need_dir && w.queue.is_empty()) {
++                        let st = try { provide { std.os.Libc } { std.os.lstat(cand)? } } catch {
++                            std.os.Errno { code } => fail std.sys.io_of(code, path),
++                        }
++                        if !(mode_kind(std.sys.stat_mode(st)) is .Dir) {
++                            fail std.sys.io(.NotDir, path)
++                        }
++                    },
++                    .Missing => if resolve_next_is_parent(w) {
++                        fail std.sys.io(.NotFound, path)
++                    },
++                };
++                continue
++            },
++        }
++    }
++}
++
+ /// The machine's filesystem, through `libc` on every backend but Metal. A failure is an
+ /// `IoError` raised here, naming the path. Blocking file, lock, sync, listing, mapping,
+-/// path-resolve, make_dir_all and remove_tree operations bracket their host calls with
+-/// `std.rt.enter_blocking(.Syscall)` on non-WASM targets, skipping zero-length reads/writes
+-/// and non-blocking flock modes; single-step metadata, path-entry and set-times calls stay
+-/// unbracketed.
++/// path-resolve, make_dir_all and remove_tree operations make their host calls through
++/// [[std.rt.blocking]], skipping zero-length reads/writes and non-blocking flock modes;
++/// single-step metadata, path-entry and set-times calls are made directly.
+ pub layer std.sys.SystemFs: std.sys.Fs {
+     /// The file's bytes as one list: the read's buffer handed over whole, not copied byte by
+     /// byte. A failed read fails before any of that, so it copies nothing.
+     fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+         let b: std.bytes.Bytes = std.bytes.Bytes.new();
+-        {
+-            let tok = fs_enter_blocking();
+-            defer std.rt.exit_blocking(tok);
+-            let code: i32 = provide { std.os.Libc } { read_code(path, mut b) };
+-            if code != 0 {
+-                fail io_of(code, path)
+-            };
+-        }
++        fs_read_whole(path, mut b)?;
+         std.bytes.Bytes.into_vec(move b)
+     }
+     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+-        {
+-            let tok = fs_enter_blocking();
+-            defer std.rt.exit_blocking(tok);
+-            let code: i32 = provide { std.os.Libc } { read_code(path, mut into) };
+-            if code != 0 {
+-                fail io_of(code, path)
+-            };
+-        }
++        fs_read_whole(path, mut into)?;
+     }
+     /// The file's bytes as an owned `str`: UTF-8 validated and transferred from the read buffer
+     /// without copying. A failed read fails before validation; invalid UTF-8 drops the buffer and
+     /// fails `Malformed`.
+     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+         let b: std.bytes.Bytes = std.bytes.Bytes.new();
+-        {
+-            let tok = fs_enter_blocking();
+-            defer std.rt.exit_blocking(tok);
+-            let code: i32 = provide { std.os.Libc } { read_code(path, mut b) };
+-            if code != 0 {
+-                fail io_of(code, path)
+-            };
+-        }
++        fs_read_whole(path, mut b)?;
+         std.bytes.Bytes.into_str(move b)?
+     }
+     fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+         {
+-            let tok = fs_enter_blocking();
+-            defer std.rt.exit_blocking(tok);
+-            let code: i32 = provide { std.os.Libc } { write_atomic(path, bytes) };
+-            if code != 0 {
+-                fail io_of(code, path)
+-            };
++            fs_blocking(|| try {
++                let code: i32 = provide { std.os.Libc } { write_atomic(path, bytes) };
++                if code != 0 {
++                    fail io_of(code, path)
++                };
++            })?
+         }
+     }
+     fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+         let out: std.Vec<std.sys.DirEntry> = std.Vec.new();
+         {
+-            let tok = fs_enter_blocking();
+-            defer std.rt.exit_blocking(tok);
+-            let code: i32 = provide { std.os.Libc } { list_into(dir, mut out) };
+-            if code != 0 {
+-                fail io_of(code, dir)
+-            };
++            fs_blocking(|| try {
++                let code: i32 = provide { std.os.Libc } { list_into(dir, mut out) };
++                if code != 0 {
++                    fail io_of(code, dir)
++                };
++            })?
+         }
+         out.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+             a.name.cmp(b.name)
+@@ -560,13 +597,13 @@
+     }
+     fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+         let listing: std.os.DirListing = {
+-            let tok = fs_enter_blocking();
+-            defer std.rt.exit_blocking(tok);
+-            try {
+-                provide { std.os.Libc } { std.os.list_dir_lossless(dir)? }
+-            } catch {
+-                std.os.Errno { code } => fail io_of(code, dir),
+-            }
++            fs_blocking(|| try {
++                try {
++                    provide { std.os.Libc } { std.os.list_dir_lossless(dir)? }
++                } catch {
++                    std.os.Errno { code } => fail io_of(code, dir),
++                }
++            })?
+         };
+         listing.entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+             a.name.cmp(b.name)
+@@ -626,47 +663,9 @@
+         } else {
+             ""
+         };
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
+-        let need_dir = resolve_needs_dir_in(flavor, path)
+-        loop {
+-            match std.path.resolve_next(mut w) {
+-                std.Option.None {} => break std.path.resolve_finish(w),
+-                std.Option.Some { value: cand } => {
+-                    let step: LinkStep = try {
+-                        match provide { std.os.Libc } { read_link_checked(cand)? } {
+-                            LinkTarget.Text { value: link } => LinkStep.Link { target: link },
+-                            LinkTarget.NonUtf8 => LinkStep.NonUtf8,
+-                        }
+-                    } catch {
+-                        std.os.Errno { code } => if code == std.os.EINVAL {
+-                            LinkStep.Plain
+-                        } else if code == std.os.ENOENT {
+-                            LinkStep.Missing
+-                        } else {
+-                            fail io_of(code, path)
+-                        },
+-                    };
+-                    match step {
+-                        .Link(link) => resolve_follow_link(mut w, link, path, mut need_dir)?,
+-                        .NonUtf8 => fail std.sys.io(.Invalid, path),
+-                        .Plain => if resolve_next_is_parent(w) || (need_dir && w.queue.is_empty()) {
+-                            let st = try { provide { std.os.Libc } { std.os.lstat(cand)? } } catch {
+-                                std.os.Errno { code } => fail io_of(code, path),
+-                            }
+-                            if !(mode_kind(std.sys.stat_mode(st)) is .Dir) {
+-                                fail std.sys.io(.NotDir, path)
+-                            }
+-                        },
+-                        .Missing => if resolve_next_is_parent(w) {
+-                            fail std.sys.io(.NotFound, path)
+-                        },
+-                    };
+-                    continue
+-                },
+-            }
+-        }
++        let out: str = "";
++        fs_resolve_into(flavor, base, path, mut out)?;
++        out
+     }
+     fn exists(path: str) -> bool fails { std.sys.IoError } {
+         try {
+@@ -676,73 +675,74 @@
+         }
+     }
+     fn make_dir_all(path: str) fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.mkdir_all(path)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, path),
+-        }
++        fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { std.os.mkdir_all(path)? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, path),
++            }
++        })?
+     }
+     fn remove_tree(path: str) fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        let failed_rel: Vec<Vec<u8>> = []
+-        try {
+-            provide { std.os.Libc } { remove_all_tracking(path, mut failed_rel)? }
+-        } catch {
+-            std.os.Errno { code } => {
+-                let shown = remove_tree_error_path_in(
+-                    std.path.host_flavor(), path, failed_rel.view_of(),
+-                )
+-                fail std.sys.io_of(code, shown)
++        fs_blocking(|| try {
++            let failed_rel: Vec<Vec<u8>> = []
++            try {
++                provide { std.os.Libc } { remove_all_tracking(path, mut failed_rel)? }
++            } catch {
++                std.os.Errno { code } => {
++                    let shown = remove_tree_error_path_in(
++                        std.path.host_flavor(), path, failed_rel.view_of(),
++                    )
++                    fail std.sys.io_of(code, shown)
++                }
+             }
+-        }
++        })?
+     }
+     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.open(path, std.sys.open_flags(how), 420)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, path),
+-        }
++        let raw = fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { std.os.into_raw(std.os.open(path, std.sys.open_flags(how), 420)?) }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, path),
++            }
++        })?
++        std.os.from_raw(raw)
+     }
+     fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { into.read_from_fd(fd, std.sys.READ_SPARE)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+-        }
++        fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { into.read_from_fd(fd, std.sys.READ_SPARE)? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, ""),
++            }
++        })?
+     }
+     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+-        let tok = if bytes.len > 0u64 { fs_enter_blocking() } else { std.rt.block_token_none() };
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.write_all(fd, bytes)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+-        }
++        fs_blocking_if(bytes.len > 0u64, || try {
++            try {
++                provide { std.os.Libc } { std.os.write_all(fd, bytes)? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, ""),
++            }
++        })?
+     }
+     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.sync_as(fd, how)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+-        }
++        fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { std.os.sync_as(fd, how)? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, ""),
++            }
++        })?
+     }
+     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+-        let tok = if fs_flock_blocks(how) { fs_enter_blocking() } else { std.rt.block_token_none() };
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.flock(fd, how)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+-        }
++        fs_blocking_if(fs_flock_blocks(how), || try {
++            try {
++                provide { std.os.Libc } { std.os.flock(fd, how)? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, ""),
++            }
++        })?
+     }
+     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+         let meta: std.sys.Stat = provide { std.os.Libc } { fstat_meta(fd)? };
+@@ -754,43 +754,43 @@
+             fail std.sys.io(std.sys.IoKind.Invalid, "")
+         };
+         if len == 0 { return 0 };
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        let raw: i32 = fd.borrow().raw_fd();
+-        try {
+-            if std.os.target() is .Windows {
+-                std.rt.win_read_at_into(raw, at, len, mut into)?
+-            } else {
+-                provide { std.os.Libc } {
+-                    if len <= READ_STREAM_CHUNK || into.cap() - start >= len {
+-                        into.read_at(raw, at, len)?
+-                    } else {
+-                        let pre: u64 = regular_file_prealloc(fd);
+-                        let total: u64 = 0;
+-                        let first: bool = true;
+-                        loop {
+-                            let rem: u64 = len - total;
+-                            if rem == 0 { break total };
+-                            let step: u64 = if rem > READ_STREAM_CHUNK { READ_STREAM_CHUNK } else { rem };
+-                            if first && pre > at {
+-                                let avail: u64 = pre - at;
+-                                let probe: u64 = if avail < READ_BACKED_PREALLOC_CAP { avail + 1 } else { avail };
+-                                step = if rem < probe { rem } else { probe };
+-                            };
+-                            first = false;
+-                            let got: u64 = into.read_at(raw, at + total, step)?;
+-                            total = total + got;
+-                            if got < step { break total }
++        fs_blocking(|| try {
++            let raw: i32 = fd.borrow().raw_fd();
++            try {
++                if std.os.target() is .Windows {
++                    std.rt.win_read_at_into(raw, at, len, mut into)?
++                } else {
++                    provide { std.os.Libc } {
++                        if len <= READ_STREAM_CHUNK || into.cap() - start >= len {
++                            into.read_at(raw, at, len)?
++                        } else {
++                            let pre: u64 = regular_file_prealloc(fd);
++                            let total: u64 = 0;
++                            let first: bool = true;
++                            loop {
++                                let rem: u64 = len - total;
++                                if rem == 0 { break total };
++                                let step: u64 = if rem > READ_STREAM_CHUNK { READ_STREAM_CHUNK } else { rem };
++                                if first && pre > at {
++                                    let avail: u64 = pre - at;
++                                    let probe: u64 = if avail < READ_BACKED_PREALLOC_CAP { avail + 1 } else { avail };
++                                    step = if rem < probe { rem } else { probe };
++                                };
++                                first = false;
++                                let got: u64 = into.read_at(raw, at + total, step)?;
++                                total = total + got;
++                                if got < step { break total }
++                            }
+                         }
+                     }
+                 }
++            } catch {
++                std.os.Errno { code } => {
++                    into.truncate(start);
++                    fail std.sys.io_of(code, "")
++                },
+             }
+-        } catch {
+-            std.os.Errno { code } => {
+-                into.truncate(start);
+-                fail std.sys.io_of(code, "")
+-            },
+-        }
++        })?
+     }
+     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+         provide { std.os.Libc } { write_at_host(fd.borrow(), at, bytes, true)? }
+@@ -799,39 +799,37 @@
+         if len > std.sys.MAX_FILE_LEN {
+             fail std.sys.io(std.sys.IoKind.Invalid, "")
+         };
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        let raw: i32 = fd.borrow().raw_fd();
+-        if std.os.target() is .Windows {
+-            try {
+-                std.rt.win_ftruncate(raw, len)?
+-            } catch {
+-                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+-            };
+-            return
+-        };
+-        loop {
+-            let got: std.os.Attempt<()> = try {
+-                provide { std.sys.FsSys } { std.sys.FsSys.ftruncate(raw, len.to_i64())? };
+-                std.os.Attempt.Done { value: () }
+-            } catch {
+-                std.os.Errno { code } => std.os.interrupted(code),
+-            };
+-            match got {
+-                std.os.Attempt.Done { value } => break value,
+-                std.os.Attempt.Again => continue,
+-                std.os.Attempt.Err { code } => fail std.sys.io_of(code, ""),
+-            }
+-        }
++        fs_blocking(|| try {
++            let raw: i32 = fd.borrow().raw_fd();
++            if std.os.target() is .Windows {
++                try {
++                    std.rt.win_ftruncate(raw, len)?
++                } catch {
++                    std.os.Errno { code } => fail std.sys.io_of(code, ""),
++                }
++            } else { loop {
++                let got: std.os.Attempt<()> = try {
++                    provide { std.sys.FsSys } { std.sys.FsSys.ftruncate(raw, len.to_i64())? };
++                    std.os.Attempt.Done { value: () }
++                } catch {
++                    std.os.Errno { code } => std.os.interrupted(code),
++                };
++                match got {
++                    std.os.Attempt.Done { value } => break value,
++                    std.os.Attempt.Again => continue,
++                    std.os.Attempt.Err { code } => fail std.sys.io_of(code, ""),
++                }
++            } }
++        })?
+     }
+     fn temp_seed(leaf: str) -> (i32, u64) {
+         let p: i32 = std.os.current_pid().to_i32();
+         (p, std.rt.temp_nonce(p, leaf))
+     }
+     fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        provide { std.os.Libc, std.sys.SystemFs } { fs_copy_host(from, to, opts)? }
++        fs_blocking(|| try {
++            provide { std.os.Libc, std.sys.SystemFs } { fs_copy_host(from, to, opts)? }
++        })?
+     }
+     fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> {
+         std.Option.Some { value: std.sys.NativeFileFd.from_host(fd) }
+@@ -848,31 +846,32 @@
+         }
+     }
+     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.open_bytes(path.view_of(), std.sys.open_flags(how), mode)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+-        }
++        let raw = fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { std.os.into_raw(std.os.open_bytes(path.view_of(), std.sys.open_flags(how), mode)?) }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
++            }
++        })?
++        std.os.from_raw(raw)
+     }
+     fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.read_file_bytes(path.view_of(), mut into)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+-        }
++        fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { std.os.read_file_bytes(path.view_of(), mut into)? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
++            }
++        })?
+     }
+     fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.save_atomic_bytes(path.view_of(), bytes.view_of())? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
+-        }
++        fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { std.os.save_atomic_bytes(path.view_of(), bytes.view_of())? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
++            }
++        })?
+     }
+     fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+         let st: std.sys.CStat = try {
+@@ -932,16 +931,18 @@
+         }
+     }
+     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { std.os.sync_dir_bytes(dir.view_of())? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, dir.display_safe()),
+-        }
++        fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { std.os.sync_dir_bytes(dir.view_of())? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, dir.display_safe()),
++            }
++        })?
+     }
+     fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+-        let tok = fs_enter_blocking();
++        // Direct on a fiber too: a map must be consumed, which [[std.rt.blocking]] does not allow, and making
++        // one reads nothing from the file.
++        let tok = std.rt.enter_blocking(.Syscall);
+         defer std.rt.exit_blocking(tok);
+         try {
+             provide { std.os.Libc } { std.os.mmap_ro_bytes(path.view_of())? }
+@@ -964,13 +965,13 @@
+         let spare: u64 = into.cap() - into.len();
+         let budget: u64 = if spare > std.sys.READ_SPARE { spare } else { std.sys.READ_SPARE };
+         let want: u64 = if max_bytes < budget { max_bytes } else { budget };
+-        let tok = fs_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+-        try {
+-            provide { std.os.Libc } { into.read_from_fd_upto(fd, want)? }
+-        } catch {
+-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+-        }
++        fs_blocking(|| try {
++            try {
++                provide { std.os.Libc } { into.read_from_fd_upto(fd, want)? }
++            } catch {
++                std.os.Errno { code } => fail std.sys.io_of(code, ""),
++            }
++        })?
+     }
+     fn exchange(from: str, to: str) fails { std.sys.IoError } {
+         try {
+--- a/sys/host.blood
++++ b/sys/host.blood
+@@ -271,11 +271,18 @@
+     }
+ }
+ 
+-priv fn sys_read_stdin_fd_max(raw_fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+-    if max_bytes == 0u64 { return 0u64 };
+-    let tok = stdio_enter_blocking();
+-    defer std.rt.exit_blocking(tok);
+-    let want: u64 = stdio_read_cap(into, max_bytes);
++priv fn stdin_read(mut into: std.bytes.Bytes) -> std.os.Attempt<u64> {
++    let fd: std.os.Fd = std.os.from_raw(0);
++    let got: std.os.Attempt<u64> = try {
++        std.os.Attempt.Done { value: provide { std.os.Libc } { into.read_from_fd(fd, std.sys.READ_SPARE)? } }
++    } catch {
++        std.os.Errno { code } => std.os.Attempt.Err { code },
++    };
++    let _ = std.os.into_raw(move fd);
++    got
++}
++
++priv fn fd_read_upto(raw_fd: i32, mut into: std.bytes.Bytes, want: u64) -> std.os.Attempt<u64> {
+     let fd: std.os.Fd = std.os.from_raw(raw_fd);
+     let got: std.os.Attempt<u64> = try {
+         std.os.Attempt.Done { value: provide { std.os.Libc } { into.read_from_fd_upto(fd, want)? } }
+@@ -283,6 +290,13 @@
+         std.os.Errno { code } => std.os.Attempt.Err { code },
+     };
+     let _ = std.os.into_raw(move fd);
++    got
++}
++
++priv fn sys_read_stdin_fd_max(raw_fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
++    if max_bytes == 0u64 { return 0u64 };
++    let want: u64 = stdio_read_cap(into, max_bytes);
++    let got: std.os.Attempt<u64> = std.rt.blocking(|| fd_read_upto(raw_fd, mut into, want));
+     match got {
+         std.os.Attempt.Done { value } => value,
+         std.os.Attempt.Again => 0u64,
+@@ -343,22 +357,16 @@
+ /// `is_tty` and zero-length calls.
+ pub layer std.sys.SystemStdio: std.sys.Stdio {
+     fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+-        let tok = stdio_enter_blocking();
+-        defer std.rt.exit_blocking(tok);
+         if std.os.target() is .Windows {
++            let tok = stdio_enter_blocking();
++            defer std.rt.exit_blocking(tok);
+             try {
+                 win_read_stdin(mut into)?
+             } catch {
+                 std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
+             }
+         } else {
+-            let stdin: std.os.Fd = std.os.from_raw(0);
+-            let got: std.os.Attempt<u64> = try {
+-                std.os.Attempt.Done { value: provide { std.os.Libc } { into.read_from_fd(stdin, std.sys.READ_SPARE)? } }
+-            } catch {
+-                std.os.Errno { code } => std.os.Attempt.Err { code },
+-            };
+-            let _ = std.os.into_raw(move stdin);
++            let got: std.os.Attempt<u64> = std.rt.blocking(|| stdin_read(mut into));
+             match got {
+                 std.os.Attempt.Done { value } => value,
+                 std.os.Attempt.Again => 0,
+--- a/sys/net.blood
++++ b/sys/net.blood
+@@ -496,18 +496,25 @@
+     loop {
+         let (swon, stok) = std.rt.mutex_raw_swap_lock_linked(word, node_a, depth)
+         if swon { return stok }
+-        let pool_ns = std.rt.pool_host_wait_slice_ns()
++        let pool_ns = if std.rt.fiber_sched() != 0 { 0 } else { std.rt.pool_host_wait_slice_ns() }
+         let step = match net_wait_slice_ns(began_ns, pool_ns)? { 0 => NET_WAIT_SLICE_MAX_NS, ns => ns }
+         if end_ns is .Some(end) {
+             let now = std.rt.monotonic_ns()
+             if now >= end { fail std.os.Errno { code: std.os.EAGAIN } }
+             step = std.num.min<u64>(step, end - now)
+         }
+-        std.rt.park_u32_timeout_raw(word, std.sync.MUTEX_LOCKED_CONTENDED, step)
++        std.rt.park_u32_timeout(word, std.sync.MUTEX_LOCKED_CONTENDED, step)
+         if pool_ns != 0 { std.rt.pool_block_hint() }
+     }
+ }
+ 
++/// Passes on the turn that [[net_turn_take]] took. The unlock wakes only threads, so this also wakes a fiber. It
++/// does not ask first whether one waits, because one on another thread can begin to wait before the unlock.
++priv fn net_turn_pass(word: u64, tok: u64) {
++    std.rt.mutex_raw_unlock_linked(word, tok)
++    if std.rt.fiber_team() != 0 { std.rt.wake_one_u32(word) }
++}
++
+ /// When the receive timeout of listener `raw` ends an `accept` that begins to wait now. The `accept` of
+ /// macOS ignores that timeout (XNU sleeps in it without one), so there none applies.
+ priv fn net_accept_end_ns(raw: i32, os: std.os.Os) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+@@ -534,7 +541,7 @@
+             let word = turns + raw.to_u64() * 4
+             return std.rt.mutex_unwind_slot { node_a, depth =>
+                 let utok = net_turn_take(word, end_ns, began_ns, node_a, depth)?
+-                defer std.rt.mutex_raw_unlock_linked(word, utok)
++                defer net_turn_pass(word, utok)
+                 if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? {
+                     fail std.os.Errno { code: std.os.EAGAIN }
+                 }
+--- a/sys/pal/watch/darwin.blood
++++ b/sys/pal/watch/darwin.blood
+@@ -670,8 +670,9 @@
+     if !(std.os.target() is .MacOs) || !std.sys.allows_native_watch() { return false }
+     if h.read_fd < 0i32 { return false }
+     let fds: std.os.PollBatch = std.os.poll_batch(h.read_fd, PAL_DARWIN_POLLIN)
++    let look: i32 = std.rt.fiber_wait_first(h.read_fd, timeout_ms)
+     let ready: i32 = try {
+-        provide { std.os.Libc } { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), timeout_ms)? }
++        provide { std.os.Libc } { std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), look)? }
+     } catch {
+         std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, "poll") },
+     }
+--- a/sys/poll/backend.blood
++++ b/sys/poll/backend.blood
+@@ -619,12 +619,26 @@
+ ) -> u64 needs { std.os.KqueueSys } fails { std.sys.IoError } {
+     out.truncate(0);
+     if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") }
++    // A fiber waits for `kq` itself to have events, so its thread runs others meanwhile. macOS can still
++    // report `kq` ready for an event that has ended since. The fiber then finds none and waits again.
++    let limit_ns = match timeout_ns { .Some(ns) => ns, .None => std.u64.MAX }
++    let on_fiber = limit_ns != 0 && std.rt.fiber_sched() != 0
++    let began = if on_fiber { std.rt.monotonic_ns() } else { 0 }
++    let spent = 0u64
+     let events: std.os.KeventBatch64 = std.os.KeventBatch64 { items: [std.os.Kevent64.zero(); 64] };
+-    let rc: i32 = try {
+-        std.os.KqueueSys.kevent64_64(kq, std.Option.None, 0, mut events, std.sys.POLL_BATCH.to_i32(), 0, std.sys.poll_timespec(timeout_ns))?
+-    } catch {
+-        std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+-    };
++    let rc: i32 = 0
++    loop {
++        if on_fiber {
++            std.rt.fiber_wait_fd(kq, false, if limit_ns == std.u64.MAX { limit_ns } else { limit_ns - spent })
++            spent = std.num.min<u64>(std.rt.monotonic_ns() - began, limit_ns)
++        }
++        rc = try {
++            std.os.KqueueSys.kevent64_64(kq, std.Option.None, 0, mut events, std.sys.POLL_BATCH.to_i32(), 0, std.sys.poll_timespec(if on_fiber { .Some(0) } else { timeout_ns }))?
++        } catch {
++            std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
++        };
++        if !on_fiber || rc != 0 || spent >= limit_ns { break }
++    }
+     interrupted = rc < 0;
+     timed_out_ns = if rc == 0 { poll_served_cap_ns(timeout_ns) } else { .None }
+     let n: u64 = if rc <= 0 { 0 } else { std.num.min<u64>(rc.to_u64(), std.sys.POLL_BATCH) };
+--- a/sys/process/capture/drain.blood
++++ b/sys/process/capture/drain.blood
+@@ -267,8 +267,10 @@
+     if std.os.target() is .Windows { return std.sys.Exit.Unknown };
+     if std.os.target() is .Wasm { return std.sys.Exit.Unknown };
+     let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 };
+-    let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
+-    defer std.rt.exit_blocking(tok);
++    std.rt.blocking(|| wait_for_exit(pid, mut st))
++}
++
++priv fn wait_for_exit(pid: std.sys.SpawnPid, mut st: std.sys.SpawnStatus) -> std.sys.Exit needs { std.sys.ProcSys } {
+     loop {
+         let got: std.os.Attempt<i32> = try {
+             std.os.Attempt.Done { value: std.sys.ProcSys.wait(pid.value, mut st, 0)? }
+--- a/sys/process/capture/exit_wait.blood
++++ b/sys/process/capture/exit_wait.blood
+@@ -210,6 +210,10 @@
+     let pool_slice: u64 = std.rt.pool_host_wait_slice_ns()
+     let sliced: bool = pool_slice != 0 && pool_slice < wait_ns
+     let step_ns: u64 = if sliced { pool_slice } else { wait_ns }
++    if std.rt.fiber_sched() != 0 {
++        std.rt.fiber_wait_fd(kq, false, step_ns)
++        step_ns = 0
++    }
+     let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall)
+     defer std.rt.exit_blocking(tok)
+     let ev = std.os.Kevent64.zero()
+@@ -241,7 +245,7 @@
+     let pool_slice: u64 = std.rt.pool_host_wait_slice_ns()
+     let sliced: bool = pool_slice != 0 && pool_slice < wait_ns
+     let step_ns: u64 = if sliced { pool_slice } else { wait_ns }
+-    let ms: i32 = std.sys.poll_timeout_ms(.Some(step_ns))
++    let ms: i32 = std.rt.fiber_wait_first(fd, std.sys.poll_timeout_ms(.Some(step_ns)))
+     let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall)
+     defer std.rt.exit_blocking(tok)
+     let fds = std.os.poll_batch(fd, std.os.POLLIN)
+--- a/sys/process/capture/io_helpers.blood
++++ b/sys/process/capture/io_helpers.blood
+@@ -114,6 +114,7 @@
+     if std.os.target() is .Windows | .Wasm || step_ns == 0u64 {
+         return
+     }
++    if std.rt.fiber_sched() != 0 { std.rt.fiber_sleep(step_ns); return }
+     let slice: u64 = std.rt.pool_host_wait_slice_ns()
+     let sliced: bool = slice != 0u64 && slice < step_ns
+     let budget: u64 = if sliced { slice } else { step_ns }
+--- a/sys/process/capture/pipe_io.blood
++++ b/sys/process/capture/pipe_io.blood
+@@ -186,8 +186,14 @@
+             let cap: i32 = std.sys.poll_timeout_ms(std.Option.Some { value: s });
+             if left < 0 || left > cap { cap } else { left }
+         };
++        let look: i32 = if sibling_fd >= 0 { step } else { std.rt.fiber_wait_first(target_fd, step) };
+         let r: i32 = try {
+-            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(nfds), step)?
++            if look != 0 && std.rt.fiber_sched() != 0 {
++                // A fiber can wait for one descriptor, and these are two.
++                match std.rt.blocking(|| try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(nfds), look)) { .Ok(n) => n, .Err(e) => fail e }
++            } else {
++                std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(nfds), look)?
++            }
+         } catch {
+             std.os.Errno { code } => if code == std.os.EINTR { 0 } else { fail std.sys.io_of(code, program) },
+         };
+--- a/sys/process/capture/read_pipe.blood
++++ b/sys/process/capture/read_pipe.blood
+@@ -97,6 +97,7 @@
+     };
+     let fd: std.os.Fd = std.os.from_raw(raw);
+     let got: std.Result<u64, i32> = {
++        let _ = std.rt.fiber_wait_first(raw, -1);
+         let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
+         defer std.rt.exit_blocking(tok);
+         // While the pool has no confirmed-running rescue thread (`pool_host_wait_slice_ns`
+--- a/sys/process.blood
++++ b/sys/process.blood
+@@ -752,7 +752,8 @@
+         let nap_us: i32 = if spin || open > 0 { BATCH_NAP_MIN_US } else { idle_us }
+         if !(std.os.target() is .Windows) {
+             if !(std.os.target() is .Wasm) {
+-                provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(nap_us) }
++                if std.rt.fiber_sched() != 0 { std.rt.fiber_sleep(nap_us.to_u64() * 1000) }
++                else { provide { std.sys.SleepSys } { std.sys.SleepSys.usleep(nap_us) } }
+             }
+         };
+         if !spin && open == 0 {
+--- a/sys/read_pipe.blood
++++ b/sys/read_pipe.blood
+@@ -38,8 +38,9 @@
+             let cap: i32 = std.sys.poll_timeout_ms(.Some(s))
+             if left > cap { cap } else { left }
+         }
++        let look: i32 = std.rt.fiber_wait_first(fd, step)
+         let ready: i32 = try {
+-            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), step)?
++            std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), look)?
+         } catch {
+             std.os.Errno { code } => if code == std.os.EINTR { 0i32 } else { fail std.sys.io_of(code, program) }
+         }
+--- a/sys/signals/posix.blood
++++ b/sys/signals/posix.blood
+@@ -224,8 +224,12 @@
+     if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") };
+     signal_wait_sliced(timeout_ns, |step: std.Option<u64>| -> SignalWaitStep {
+         let ev: std.os.Kevent64 = std.os.Kevent64.zero();
++        let look: std.Option<u64> = if std.rt.fiber_sched() == 0 { step } else {
++            std.rt.fiber_wait_fd(kq, false, step ?? std.u64.MAX);
++            .Some(0)
++        };
+         let rc: i32 = try {
+-            std.os.KqueueSys.kevent64_one(kq, std.os.Kevent64.zero(), 0, mut ev, 1, 0, std.sys.poll_timespec(step))?
++            std.os.KqueueSys.kevent64_one(kq, std.os.Kevent64.zero(), 0, mut ev, 1, 0, std.sys.poll_timespec(look))?
+         } catch {
+             std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+         };
+--- a/sys.blood
++++ b/sys.blood
+@@ -111,6 +111,7 @@
+     fn sleep(d: std.time.Duration) {
+         if d.ns <= 0 { return }
+         let ns: u64 = d.ns.to_u64()
++        if std.rt.fiber_sched() != 0 { std.rt.fiber_sleep(ns); return }
+         let start = std.rt.monotonic_ns()
+         let is_wasm = std.os.target() is .Wasm
+         let tok = if !is_wasm { std.rt.enter_blocking(.Syscall) } else { std.rt.block_token_none() }
+--- a/tasks.blood
++++ b/tasks.blood
+@@ -43,7 +43,12 @@
+ priv fn cell_or(c: ScopeCell, val: u64, order: std.sync.Ordering) -> u64 = @intrinsic("atomic_fetch_or");
+ priv fn cell_cas(c: ScopeCell, expect: u64, want: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool) = @intrinsic("atomic_compare_exchange");
+ /// This thread's id (the VM: the running fiber's), unique while it runs.
+-priv fn task_tid() -> u64 = @intrinsic("current_tid");
++priv fn task_thread_tid() -> u64 = @intrinsic("current_tid");
++/// The running fiber's id, or the thread's outside one.
++priv fn task_tid() -> u64 {
++    let f = std.rt.fiber_id()
++    if f == 0 { task_thread_tid() } else { f }
++}
+ 
+ /// The running job's process-unique, stable, non-zero execution id, distinct across concurrent, helped, and
+ /// inline-fallback jobs on the same OS thread (and across cooperative VM fibers). Lazily minted on
+@@ -1341,6 +1346,20 @@
+     cancel_wait_link(std.rt.exchange_scope(.None), node) != CANCEL_LINK_CANCELLED
+ }
+ 
++/// Pauses the running fiber until descriptor `fd` may be ready, its scope is cancelled, or `timeout_ns` has passed.
++/// It can return early. `false`, without waiting, when no cancel could wake it: outside a scope, in a cancelled one
++/// or inside an `@export` frame. Call it only on a fiber.
++pub fn std.rt.fiber_wait_fd_cancel(fd: i32, writes: bool, timeout_ns: u64) -> bool {
++    if std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_LIVE || !std.rt.cancel_poll_trackable() { return false }
++    let word = ScopeCell32 { cell: 0u32 }
++    let word_a = cell32_addr(word)
++    let node = std.rt.cancel_wait_futex_node(word_a)
++    if !std.rt.cancel_poll_arm(node) { return false }
++    defer std.rt.cancel_wait_unregister(node)
++    std.rt.fiber_wait_fd_or(fd, writes, timeout_ns, word_a)
++    true
++}
++
+ /// How long [[std.rt.park_cancel]] parks at a time inside an `@export` frame (20 ms, like [[std.sys.Poll.Live]]).
+ priv const PARK_CANCEL_SLICE_NS: u64 = 20_000_000u64
+ 
+@@ -1985,10 +2004,34 @@
+     fn join_raw(move task: Task<(), NoError>) { if std.rt.fibers_active() { det_join_raw(move task) } else { native_join_raw(move task, .Pool) } }
+     fn cancel(token: CancelToken) { if std.rt.fibers_active() { det_cancel(token) } else { native_cancel(token) } }
+     fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+-    fn yield_now(frame: ScopeFrame) -> u64 { if std.rt.fibers_active() { det_yield(frame) } else { std.rt.pool_yield_now(); det_yield_rng(frame) } }
+-    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else { provide { std.os.Libc } { std.rt.pool_width() } } }
+-    fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } } }
++    fn yield_now(frame: ScopeFrame) -> u64 { if std.rt.fibers_active() { det_yield(frame) } else if std.rt.fiber_sched() != 0 { std.rt.fiber_yield_now(); det_yield_rng(frame) } else { std.rt.pool_yield_now(); det_yield_rng(frame) } }
++    fn width() -> u64 { if std.rt.fibers_active() { 1u64 } else if std.rt.fiber_sched() != 0 { std.rt.fiber_width() } else { provide { std.os.Libc } { std.rt.pool_width() } } }
++    fn carrier_limit() -> u64 { if std.rt.fibers_active() { std.rt.POOL_SLOTS } else if std.rt.fiber_sched() != 0 { std.rt.FIBER_LIMIT } else { provide { std.os.Libc } { std.rt.pool_carrier_limit() } } }
+ }
++/// Fibers: every fork runs on a stack of its own, and tasks take turns on as many threads as there are CPUs, or
++/// `BLOOD_THREADS`. A task that waits on a channel, a `Mutex`, a join, a socket or another `std` wait lets the
++/// others on its thread run, so thousands can wait at once. A task also gives way in `yield_now`, and otherwise
++/// runs until it waits or ends. Idle threads take tasks that have not started. One that has started stays on
++/// its thread. While the first scope is open, [[PoolTasks]] on this thread makes fibers too.
++///
++/// Each fiber has its own arena, so it may wait inside `provide { std.mem.Arena }`.
++pub layer FiberTasks: Tasks {
++    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame {
++        std.rt.fiber_enter()
++        det_scope_enter(parent, max_concurrency, 0x9e3779b97f4a7c15u64)
++    }
++    fn scope_exit(frame: ScopeFrame) { pool_scope_exit(frame); std.rt.fiber_leave() }
++    fn scope_context(next: Option<CancelToken>) -> CancelToken { std.rt.exchange_scope(next) }
++    fn token(frame: ScopeFrame) -> CancelToken { make_cancel_token(cell_addr(frame.cancel_cell), scope_hub_deferred(frame)) }
++    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> { det_task_done(pool_task_cancel_key(frame), pool_fork_id(frame, job)) }
++    fn join(task_id: u64, cell: TaskCell) { std.rt.task_native_join(task_id, cell.addr) }
++    fn join_raw(move task: Task<(), NoError>) { native_join_raw(move task, .Pool) }
++    fn cancel(token: CancelToken) { native_cancel(token) }
++    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
++    fn yield_now(frame: ScopeFrame) -> u64 { std.rt.fiber_yield_now(); det_yield_rng(frame) }
++    fn width() -> u64 { std.rt.fiber_width() }
++    fn carrier_limit() -> u64 { std.rt.FIBER_LIMIT }
++}
+ /// A packed live word's child count (the high half tags a waiting thread, [[std.rt.pool_park_on]]).
+ priv const POOL_LIVE_COUNT: u64 = 0xFFFF_FFFFu64
+ /// How long [[std.rt.pool_live_drain]] parks between looks at a scope's live word: a child's end
+@@ -2000,7 +2043,7 @@
+ /// its children's messages tells a trapped child from a slow one. `(0, 0)` for no address and
+ /// under the VM's fibers, where a task's id names a fiber rather than a live word.
+ pub fn std.rt.pool_live_state(live_addr: u64) -> (u64, u8) {
+-    if live_addr == 0u64 || std.rt.fibers_active() { return (0u64, 0u8) }
++    if live_addr == 0u64 || std.rt.fibers_active() || std.rt.fiber_sched() != 0 { return (0u64, 0u8) }
+     let v = std.rt.atomic_load_at<u64>(live_addr, std.sync.Ordering.Acquire)
+     (v & POOL_LIVE_COUNT, ((v & std.rt.LIVE_TRAP_MASK) >> std.rt.LIVE_TRAP_SHIFT).to_u8())
+ }
+@@ -2011,7 +2054,7 @@
+ /// none. Once it returns, no child of the scope can touch what it captured. Returns `0` at once
+ /// for no address and under the VM's fibers, whose scope exit itself parks until every child ends.
+ pub fn std.rt.pool_live_drain(live_addr: u64) -> u8 {
+-    if live_addr == 0u64 || std.rt.fibers_active() { return 0u8 }
++    if live_addr == 0u64 || std.rt.fibers_active() || std.rt.fiber_sched() != 0 { return 0u8 }
+     loop {
+         let count = std.rt.atomic_load_at<u64>(live_addr, std.sync.Ordering.Acquire) & POOL_LIVE_COUNT
+         if count == 0u64 { break }
+@@ -2112,7 +2155,7 @@
+         }
+         let live_addr = cell_addr(frame.live)
+         match wait {
+-            .Pool => std.rt.pool_wait_place(live_addr, cap),
++            .Pool => if std.rt.fiber_sched() != 0 { std.rt.park_u32(live_addr, cur.to_u32()) } else { std.rt.pool_wait_place(live_addr, cap) },
+             .Blocking => blocking_park_live_below(live_addr, cap),
+         }
+         continue
+@@ -2167,6 +2210,7 @@
+     } else {
+         let _ = cell_add(frame.live, 1u64, std.sync.Ordering.AcqRel)
+     }
++    if std.rt.fiber_sched() != 0 { return std.rt.fiber_fork(live_addr, code, env, pay) }
+     if !std.rt.pool_fork(live_addr, code, env, pay) { std.rt.pool_run_inline(live_addr, code, env, pay) }
+     live_addr | std.rt.TASK_ID_SCHED_POOL
+ }
+@@ -2196,7 +2240,9 @@
+             }
+         }
+     }
+-    if live_v != 0u64 || std.rt.task_tls_read(std.rt.TLS_POOL_SLOT_HINT) == 1u64 {
++    if std.rt.fiber_sched() != 0 {
++        std.rt.fiber_wait_end(live_addr, 0)
++    } else if live_v != 0u64 || std.rt.task_tls_read(std.rt.TLS_POOL_SLOT_HINT) == 1u64 {
+         std.rt.pool_wait(live_addr, 0, 1)
+     }
+     if tracked || live_v != 0u64 {

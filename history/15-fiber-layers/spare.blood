@@ -1,0 +1,70 @@
+/// Keeps a few server loops idle, instead of one for every client that might come. When a loop takes a
+/// connection, another starts in its place. A loop whose connection ends stops if enough others are idle.
+///
+/// Each loop must serve one connection at a time, inside `run_shared` and `provide { OneLoop, SpareNet }`:
+///
+///     provide { SpareCount(16) } { run_shared(4, 16) { _ => ... } }
+namespace fibers
+
+/// The number of idle loops of one server. All its loops share it.
+pub shareable service Spares {
+    /// An idle loop took a connection. True if another loop should start.
+    fn take() -> bool
+    /// A loop is free again. False if it should stop, because enough others are idle.
+    fn give_back() -> bool
+}
+
+/// Starts with `wanted` idle loops, and keeps about that many.
+pub layer SpareCount(wanted: u64): Spares {
+    let idle: std.sync.Atomic<u64> = std.sync.Atomic.new(wanted)
+    fn take() -> bool {
+        if idle.fetch_sub(1, .SeqCst) > wanted { return false }
+        // The new loop counts from now on, so that other loops do not start one for the same place.
+        let _ = idle.fetch_add(1, .SeqCst)
+        true
+    }
+    fn give_back() -> bool {
+        if idle.fetch_add(1, .SeqCst) < wanted { return true }
+        let _ = idle.fetch_sub(1, .SeqCst)
+        false
+    }
+}
+
+/// What one loop is doing.
+pub shareable service Loop {
+    fn took(fd: i32)
+    fn closed(fd: i32)
+    /// Whether the loop should stop. Ask on every turn: `http.serve_on` does so if `tick_ms` is None.
+    fn is_ending() -> bool
+}
+
+pub layer OneLoop: Loop needs { Spares, Fib } {
+    let connection: std.sync.Atomic<i32> = std.sync.Atomic.new(-1)
+    let ending: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn took(fd: i32) {
+        connection.store(fd, .SeqCst)
+        // A loop that was about to stop is no longer counted as idle.
+        if ending.load(.SeqCst) { ending.store(false, .SeqCst) } else if Spares.take() { Fib.spawn(0) }
+    }
+    fn closed(fd: i32) {
+        // Handlers close sockets of their own.
+        if fd != connection.load(.SeqCst) { return }
+        connection.store(-1, .SeqCst)
+        if !Spares.give_back() { ending.store(true, .SeqCst) }
+    }
+    fn is_ending() -> bool { ending.load(.SeqCst) }
+}
+
+/// Tells `Loop` which connections `http` accepts and closes.
+pub layer SpareNet: std.sys.Net needs { std.sys.Net, Loop } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        Loop.took(fd.borrow().raw_fd())
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        Loop.closed(fd.borrow().raw_fd())
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}

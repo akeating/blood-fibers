@@ -1,0 +1,89 @@
+/// Tasks that change threads while they calculate, and what they must keep.
+namespace long
+
+/// The system thread that runs the caller.
+pub shareable extern service ThreadId { fn pthread_self() -> u64 = "pthread_self"; }
+
+struct Odd { who: u64, step: u64 }
+
+fn fail_at(who: u64, step: u64) fails { Odd } {
+    let _ = spin(20000)
+    fail Odd { who, step }
+}
+
+/// Calculates for about `n` steps, and can be interrupted at any of its checks.
+fn spin(n: u64) -> u64 {
+    let x = n | 1
+    for i in 0..n { x = (x * 48271u64.black_box()) % 1000003 + i % 7 }
+    x.black_box()
+}
+
+/// How often task `i` found something wrong, and how often it was on another thread than in the round before.
+fn mixed(i: u64, rounds: u64, lock: std.sync.Mutex<u64>) -> (u64, u64) needs { std.tasks.Tasks, ThreadId } {
+    let wrong = 0u64
+    let moves = 0u64
+    let thread = ThreadId.pthread_self()
+    let words: Vec<str> = []
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for n in 0..rounds {
+        provide { std.mem.Arena } {
+            let marks = std.slice.new<u64>(16 + (n * 7 + i * 5) % 50, i * 1000 + n)
+            let _ = spin(30000)
+            let more = std.slice.new<u64>(9, n)
+            let _ = spin(10000)
+            for m in marks { if m != i * 1000 + n { wrong = wrong + 1 } }
+            for m in more { if m != n { wrong = wrong + 1 } }
+        }
+        let word = "a word that is long enough for the heap, number $n of $i"
+        seen.insert(word.clone(), n)
+        words.push(move word)
+        let _ = spin(10000)
+        if (seen.lookup(words[n]) ?? 9999) != n { wrong = wrong + 1 }
+        try { fail_at(i, n)?; wrong = wrong + 1 } catch { Odd { who, step } => { if who != i || step != n { wrong = wrong + 1 } } }
+        lock.with { v => { let was = v; let _ = spin(3000); v = was + 1 } }
+        if n % 16 == 0 {
+            let sum = 0u64
+            scope {
+                let a = fork { spin(20000) }
+                let b = fork { spin(20000) }
+                sum = std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+            }
+            if sum != 2 * spin(20000) { wrong = wrong + 1 }
+        }
+        let now = ThreadId.pthread_self()
+        if now != thread { moves = moves + 1; thread = now }
+    }
+    (wrong, moves)
+}
+
+/// Runs `tasks` such tasks of different lengths, so that threads run out of work at different times. Returns what
+/// was wrong and how often a task changed threads.
+pub fn moving(tasks: u64, rounds: u64) -> (u64, u64) needs { std.tasks.Tasks, ThreadId } {
+    let lock = std.sync.Mutex.new(0u64)
+    let (wrong, moves, all) = (0u64, 0u64, 0u64)
+    scope {
+        let ts: Vec<std.tasks.Task<(u64, u64), std.tasks.NoError>> = []
+        for i in 0..tasks { all = all + rounds * (1 + i % 4) / 4; ts.push(fork { mixed(i, rounds * (1 + i % 4) / 4, lock) }) }
+        for t in move ts { let (w, m) = std.tasks.Task.join_ok(move t); wrong = wrong + w; moves = moves + m }
+    }
+    if std.sync.Mutex.into_inner(move lock) != all { wrong = wrong + 1 }
+    (wrong, moves)
+}
+
+/// Starts three tasks for each thread, a third of them long, so that threads run out of work while others still have
+/// interrupted tasks. Returns how many ended on another thread than the one they started on.
+pub fn short_scope() -> u64 needs { std.tasks.Tasks, ThreadId } {
+    let moved = 0u64
+    scope {
+        let ts: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+        for i in 0..std.tasks.Tasks.width() * 3 {
+            ts.push(fork {
+                let thread = ThreadId.pthread_self()
+                let _ = spin(if i % 3 == 0 { 6000000 } else { 1500000 })
+                ThreadId.pthread_self() != thread
+            })
+        }
+        for t in move ts { if std.tasks.Task.join_ok(move t) { moved = moved + 1 } }
+    }
+    moved
+}

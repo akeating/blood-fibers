@@ -1,0 +1,52 @@
+namespace fibers
+
+/// 40 clients ask a server that starts with 3 idle loops. Half ask for /slow. Returns the number of right
+/// replies, of fast ones that came before any slow one, of loops that ran in all, and of loops left at the end.
+fn ask_spares(threads: u32) -> (u64, u64, u64, u64) needs { Fib, Spares, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let correct = std.sync.Atomic.new<u64>(0)
+    let early = std.sync.Atomic.new<u64>(0)
+    let slow_done = std.sync.Atomic.new<u64>(0)
+    let clients = std.sync.Atomic.new<u64>(40)
+    let ran = std.sync.Atomic.new<u64>(0)
+    let live = std.sync.Atomic.new<u64>(0)
+    let rest = std.sync.Atomic.new<u64>(0)
+    let stop = std.sync.Atomic.new<bool>(false)
+    // `Fib.spawn(0)` starts a server loop too.
+    run_shared(threads, 44) { i =>
+        if i < 3 {
+            let _ = ran.fetch_add(1, .SeqCst)
+            let _ = live.fetch_add(1, .SeqCst)
+            let options = http.ServeOptions { max_conns: 1, tick_ms: Option.Some(5), config: http.Config { queue_at_cap: true } }
+            serve_spare(listener, options, 0, { _ => if stop.load(.SeqCst) { http.TickAction.Stop } else { http.TickAction.Continue } })
+            let _ = live.fetch_sub(1, .SeqCst)
+        } else if i < 43 {
+            let slow = i % 2 == 0
+            if get(port, if slow { "slow" } else { "fast" }) { let _ = correct.fetch_add(1, .SeqCst) }
+            if slow { let _ = slow_done.fetch_add(1, .SeqCst) } else if slow_done.load(.SeqCst) == 0 { let _ = early.fetch_add(1, .SeqCst) }
+            let _ = clients.fetch_sub(1, .SeqCst)
+        } else {
+            // Once the clients are done, the extra loops have a second to stop.
+            while clients.load(.SeqCst) > 0 { Fib.sleep_ms(5) }
+            for _ in 0..200 { if live.load(.SeqCst) == 3 { break }; Fib.sleep_ms(5) }
+            rest.store(live.load(.SeqCst), .SeqCst)
+            stop.store(true, .SeqCst)
+        }
+    }
+    (correct.load(.SeqCst), early.load(.SeqCst), ran.load(.SeqCst), rest.load(.SeqCst))
+}
+
+test "a server starts loops as clients come, and stops them again" {
+    provide { std.sys.Host } {
+        for threads in 0..2 {
+            provide { Fib, std.tasks.PoolTasks, FiberNet, FiberPoll, FiberClock, SpareCount(3) } {
+                let (correct, early, ran, rest) = ask_spares(if threads == 0 { 1u32 } else { 4 })?
+                assert (correct, early, rest) == (40, 20, 3)
+                // The 20 slow clients wait at the same time, each in a loop of its own.
+                assert ran >= 20 && ran <= 43
+            }
+        }
+    }
+}

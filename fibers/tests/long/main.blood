@@ -1,0 +1,26 @@
+/// `long slices` shows long calculations beside short tasks, `long cost` what the checks in loops cost, and
+/// `long loops` prints a number for many kinds of loops, which has to be the same with and without checks.
+namespace long
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } {
+    match std.sys.Env.arg(0) ?? "slices" {
+        "cost" => cost(),
+        "loops" => for n in SIZES { std.sys.Stdio.eprintln("$n: ${all_loops(n, 7)}") },
+        "again" => provide { std.tasks.FiberTasks } { for _ in 0..20u64 { again(20000) } },
+        "late" => provide { std.tasks.FiberTasks } { for n in [12u64, 24, 48, 96] { std.sys.Stdio.eprintln("the last of $n tasks started after ${last_start(n)} ms") } },
+        "moves" => provide { std.tasks.FiberTasks, ThreadId, std.sys.Clock.Live } {
+            let t = std.sys.Clock.now()
+            let (wrong, moves) = (0u64, 0u64)
+            for _ in 0..(std.num.parse_u64(std.sys.Env.arg(1) ?? "1") ?? 1) { let (w, m) = moving(48, 200); wrong = wrong + w; moves = moves + m }
+            std.sys.Stdio.eprintln("$wrong wrong, $moves times on another thread than before, ${(std.sys.Clock.now() - t) / 1000000} ms")
+        },
+        "ends" => provide { std.sys.Clock.Live, ThreadId } {
+            let t = std.sys.Clock.now()
+            let moves = 0u64
+            for _ in 0..50 { provide { std.tasks.FiberTasks } { moves = moves + short_scope() } }
+            std.sys.Stdio.eprintln("$moves tasks moved in 50 scopes, ${(std.sys.Clock.now() - t) / 1000000} ms")
+        },
+        "pool" => provide { std.tasks.PoolTasks } { for kind in 0..3u64 { slices(kind) } },
+        _ => provide { std.tasks.FiberTasks } { for kind in 0..3u64 { slices(kind) } },
+    }
+}

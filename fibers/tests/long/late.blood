@@ -1,0 +1,18 @@
+namespace long
+
+/// How long the last of `n` tasks waits to start when none of them ever waits.
+pub fn last_start(n: u64) -> u64 needs { std.tasks.Tasks } {
+        let t0 = std.perf.now_ns()
+        let last = std.sync.Atomic.new(0u64)
+        scope {
+            let all = [fork {
+                let _ = last.fetch_add(1, .AcqRel)
+                let at = std.perf.now_ns() - t0
+                while last.load(.Acquire) < n { let _ = at.black_box() }
+                at
+            } for _ in 0..n]
+            let most = 0u64
+            for t in move all { most = std.num.max(most, std.tasks.Task.join_ok(move t)) }
+            most / 1000000
+        }
+}

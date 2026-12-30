@@ -1,0 +1,172 @@
+/// The chat server with tasks: one actor for each room, and a reader and a writer for each client. All of them wait in
+/// ordinary calls. A room is the only one that knows its members, so nothing needs a lock.
+namespace chat
+
+linear enum ToRoom {
+    Join { who: u64, out: std.sync.Sink<std.bytes.Bytes> },
+    Say { text: std.bytes.Bytes },
+    Leave { who: u64 },
+}
+
+linear struct Member { who: u64, out: std.sync.Sink<std.bytes.Bytes> }
+
+/// Rooms live as long as the server, so a room that is closed means that the server ends. Clients use the inbox itself
+/// and no `Sink`, because releasing the last `Sink` would close it when a room is empty.
+fn tell(inbox: std.sync.Channel<ToRoom>, move what: ToRoom) {
+    match std.sync.Channel.send(inbox, move what) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => forget(move item),
+        .Err(.Closed { item }) => forget(move item),
+    }
+}
+
+fn forget(move what: ToRoom) {
+    match move what {
+        .Join { out, .. } => std.sync.Sink.release(move out),
+        .Say { .. } => (),
+        .Leave { .. } => (),
+    }
+}
+
+/// Passes each message on to all members, in the order in which the room got them.
+fn room(inbox: std.sync.Channel<ToRoom>) needs { std.tasks.Tasks } {
+    let members: Vec<Member> = []
+    try {
+        while true {
+            match std.sync.Channel.recv(inbox)? {
+                .Join { who, out } => members.push(Member { who, out: move out }),
+                .Say { text } => {
+                    let frame = text_frame(text.view_of())
+                    for m in members {
+                        // A client that reads too slowly is dropped. Its tasks end when its queue closes.
+                        if std.sync.Sink.try_send(m.out, frame.clone()) is .Err(_) { std.sync.Sink.close(m.out) }
+                    }
+                },
+                .Leave { who } => {
+                    let at = 0u64
+                    while at < members.len() && members[at].who != who { at = at + 1 }
+                    if std.Vec.try_remove(mut members, at) is .Some(m) { let Member { out, .. } = move m; std.sync.Sink.release(move out) }
+                },
+            }
+        }
+    } catch { std.sync.ChannelClosed => () }
+    for m in move members { let Member { out, .. } = move m; std.sync.Sink.release(move out) }
+}
+
+/// Sends what the room and the reader put in the queue, until it closes. Ends the client's tasks if a send fails.
+fn writer(s: std.os.Fd, queue: std.sync.Channel<std.bytes.Bytes>, client: std.tasks.CancelToken) needs { std.sys.Net, std.tasks.Tasks } {
+    try {
+        while true {
+            let all = std.sync.Channel.recv(queue)?
+            while all.len() < 65536 {
+                match std.sync.Channel.try_recv(queue) { .Ok(more) => all.push_bytes(more.view_of()), .Err(_) => break }
+            }
+            with_timeout(std.time.millis(10000)) { std.sys.Net.send(s, all.view_of())? }
+        }
+    } catch { _ => () }
+    client.cancel()
+}
+
+/// Reads the client's messages until it leaves.
+fn reader(s: std.os.Fd, mut rx: std.bytes.Bytes, to_room: std.sync.Channel<ToRoom>, queue: std.sync.Channel<std.bytes.Bytes>)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    while true {
+        match next(mut rx) {
+            .More => if std.sys.Net.recv_upto(s, mut rx, 4096)? == 0 { return },
+            .Text { text } => tell(to_room, .Say { text }),
+            .Ping { data } => { let _ = std.sync.Channel.send(queue, pong_frame(data.view_of())) },
+            .Other => (),
+            .End => return,
+        }
+    }
+}
+
+/// Reads the request that opens the connection, answers it and returns the number of the room.
+fn greet(s: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    while rx.len() < 8192 {
+        if std.sys.Net.recv_upto(s, mut rx, 4096)? == 0 { return .None }
+        if hello(rx.view_of()) is .Some(h) {
+            if h.reply.len == 0 { return .None }
+            rx.consume(h.used)
+            std.sys.Net.send(s, std.bytes.of_str(h.reply))?
+            return .Some(h.room)
+        }
+    }
+    .None
+}
+
+fn client(arrivals: std.sync.Channel<std.os.Fd>, who: u64, rooms: [std.sync.Channel<ToRoom>]) needs { std.sys.Net, std.tasks.Tasks } {
+    let got: Option<std.os.Fd> = try { std.sync.Channel.recv(arrivals)? }
+    match got { .Some(s) => talk(move s, who, rooms), .None => () }
+}
+
+fn talk(move s: std.os.Fd, who: u64, rooms: [std.sync.Channel<ToRoom>]) needs { std.sys.Net, std.tasks.Tasks } {
+    let rx = std.bytes.Bytes.new()
+    let number: Option<u64> = try { greet(s, mut rx)? ?? fail std.sync.ChannelClosed {} }
+    if number is .Some(n) {
+        let queue = std.sync.Channel.new<std.bytes.Bytes>(MAX_WAITING)
+        scope {
+            let me = std.tasks.scope_token()
+            let w = fork { writer(s, queue, me) }
+            tell(rooms[n % rooms.len()], .Join { who, out: std.sync.Channel.sink(queue) })
+            try { reader(s, mut rx, rooms[n % rooms.len()], queue)? } catch { std.sys.IoError { .. } => () }
+            tell(rooms[n % rooms.len()], .Leave { who })
+            std.sync.Channel.close(queue)
+            w.join_ok()
+        }
+        std.sync.Channel.release(move queue)
+    }
+    std.sys.Net.close_quiet(move s)
+}
+
+/// Accepts clients for as long as the server runs, and joins the tasks of those that have left.
+fn run_actors(listener: std.os.Fd, rooms: u64) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let inboxes: Vec<std.sync.Channel<ToRoom>> = []
+    for _ in 0..rooms { inboxes.push(std.sync.Channel.new<ToRoom>(1024)) }
+    // A task can't be given a socket when it starts, so it takes it from here.
+    let arrivals = std.sync.Channel.unbounded<std.os.Fd>()
+    let left = std.sync.Channel.unbounded<u64>()
+    scope {
+        let actors: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for k in 0..rooms { actors.push(fork { room(inboxes[k]) }) }
+        // Both lists are in the order of `who`.
+        let clients: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let names: Vec<u64> = []
+        let who = 0u64
+        while who < 18446744073709551615 {
+            let s: Option<std.os.Fd> = try { std.sys.Net.accept(listener)? }
+            match s {
+                .Some(fd) => {
+                    who = who + 1
+                    let me = who
+                    give(arrivals, move fd)
+                    clients.push(fork { client(arrivals, me, inboxes); let _ = std.sync.Channel.send(left, me) })
+                    names.push(who)
+                },
+                .None => std.sys.Clock.sleep(std.time.millis(10)),
+            }
+            while true {
+                let gone = match std.sync.Channel.try_recv(left) { .Ok(w) => w, .Err(_) => break }
+                let at = names.binary_search(gone) ?? continue
+                let _ = std.Vec.try_remove(mut names, at)
+                match std.Vec.try_remove(mut clients, at) { .Some(t) => std.tasks.Task.join_ok(move t), .None => () }
+            }
+        }
+        for c in inboxes { std.sync.Channel.close(c) }
+        for t in move clients { std.tasks.Task.join_ok(move t) }
+        for t in move actors { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move left)
+    std.sync.Channel.close_drain(move arrivals, { move s => std.sys.Net.close_quiet(move s) })
+    for c in move inboxes { std.sync.Channel.close_drain(move c, { move m => forget(move m) }) }
+}
+
+fn give(arrivals: std.sync.Channel<std.os.Fd>, move s: std.os.Fd) needs { std.sys.Net } {
+    match std.sync.Channel.send(arrivals, move s) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+}

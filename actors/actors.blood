@@ -1,0 +1,224 @@
+/// Actors that take no task while they are silent. An actor is a slot with its state and its mailbox. A send to a silent
+/// actor puts its number in a queue, and a task takes it from there, handles its messages and leaves it again.
+/// `S` is the state of an actor, `M` a message and `R` an answer.
+namespace act
+
+/// An actor handles this many messages before others get their turn.
+const TURN: u64 = 32
+
+struct Slot<S, M> { state: Option<S>, mail: std.VecDeque<M>, queued: bool }
+
+const NOBODY: u64 = 0xFFFFFFFF
+
+/// The actor that handles a message, and the task that runs it.
+pub struct Me { who: u64, priv task: u64 }
+
+/// Where an answer goes. It is plain data, so a message can carry it. Each is good for one answer.
+pub struct Ticket { priv who: u64, priv task: u64, priv number: u64 }
+
+pub enum NoAnswer {
+    /// The actors wait for each other in a circle that this question would close. It was not sent.
+    Circle,
+    /// The time is over.
+    Late,
+}
+
+/// Owns the actors.
+pub linear struct House<S, M, R> {
+    priv slots: Vec<std.sync.Mutex<Slot<S, M>>>,
+    /// The actors that have messages and that no task runs. Each is here at most once.
+    priv ready: std.sync.Channel<u64>,
+    /// Messages that were sent and not handled yet.
+    priv open: std.sync.Atomic<u64>,
+    priv turns: std.sync.Atomic<u64>,
+    /// For each actor the one it waits for, in the lower 32 bits, and the number of its question.
+    priv asks: Vec<std.sync.Atomic<u64>>,
+    /// For each task the answers to its questions.
+    priv answers: Vec<std.sync.Channel<(u64, R)>>,
+    priv questions: std.sync.Atomic<u64>,
+}
+
+/// What tasks share while the actors run.
+pub struct Actors<S, M, R> {
+    priv slots: view [std.sync.Mutex<Slot<S, M>>],
+    priv ready: view std.sync.Channel<u64>,
+    priv open: view std.sync.Atomic<u64>,
+    priv turns: view std.sync.Atomic<u64>,
+    priv asks: view [std.sync.Atomic<u64>],
+    priv answers: view [std.sync.Channel<(u64, R)>],
+    priv questions: view std.sync.Atomic<u64>,
+}
+
+/// `n` actors, for up to `most` tasks.
+pub fn new<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(n: u64, most: u64, state: |u64| -> S) -> House<S, M, R> {
+    let slots: Vec<std.sync.Mutex<Slot<S, M>>> = std.Vec.with_capacity(n)
+    for i in 0..n { slots.push(std.sync.Mutex.new(Slot { state: .Some(state(i)), mail: std.VecDeque.new<M>(), queued: false })) }
+    let asks: Vec<std.sync.Atomic<u64>> = std.Vec.with_capacity(n)
+    for _ in 0..n { asks.push(std.sync.Atomic.new(NOBODY)) }
+    // The last one is for the function that feeds the actors.
+    let answers: Vec<std.sync.Channel<(u64, R)>> = []
+    for _ in 0..most + 1 { answers.push(std.sync.Channel.unbounded<(u64, R)>()) }
+    House {
+        slots: move slots, ready: std.sync.Channel.unbounded<u64>(), open: std.sync.Atomic.new(0u64), turns: std.sync.Atomic.new(0u64),
+        asks: move asks, answers: move answers, questions: std.sync.Atomic.new(0u64),
+    }
+}
+
+fn add(cell: std.sync.Atomic<u64>, n: u64) { let _ = cell.fetch_add(n, .AcqRel) }
+fn subtract(cell: std.sync.Atomic<u64>, n: u64) { let _ = cell.fetch_sub(n, .AcqRel) }
+fn value(cell: std.sync.Atomic<u64>) -> u64 { cell.load(.Acquire) }
+
+pub fn count<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(a: Actors<S, M, R>) -> u64 { a.slots.len() }
+
+/// Never waits. The mailbox has no limit.
+pub fn send<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(a: Actors<S, M, R>, to: u64, move message: M) {
+    add(a.open, 1)
+    // A block that a lock runs can't take values from here, so another lock carries the message in.
+    let parcel = std.sync.Mutex.new(Option<M>.Some(move message))
+    let wake = a.slots[to].with { mut s =>
+        parcel.with { mut p => if std.mem.replace(mut p, .None) is .Some(m) { s.mail.push_back(move m) } }
+        let was = s.queued
+        s.queued = true
+        !was
+    }
+    let _ = std.sync.Mutex.into_inner(move parcel)
+    if wake { let _ = std.sync.Channel.try_send(a.ready, to) }
+}
+
+fn next(cell: std.sync.Atomic<u64>) -> u64 { cell.fetch_add(1, .Relaxed) + 1 }
+fn set(cells: [std.sync.Atomic<u64>], i: u64, to: u64) { cells[i].store(to, .SeqCst) }
+fn seen(cells: [std.sync.Atomic<u64>], i: u64) -> u64 { cells[i].load(.SeqCst) }
+fn clear(cells: [std.sync.Atomic<u64>], i: u64, from: u64) { let _ = cells[i].compare_exchange(from, NOBODY, .SeqCst, .Relaxed) }
+
+/// Follows who waits for whom from `at`. Returns a sum of the questions on the way if it leads to `who`.
+@overflow(wrap)
+fn circle(asks: [std.sync.Atomic<u64>], at: u64, who: u64) -> Option<u64> {
+    let sum = 0u64
+    let k = at
+    for _ in 0..asks.len() + 1 {
+        if k == who { return .Some(sum) }
+        let w = seen(asks, k)
+        if w % 4294967296 == NOBODY { return .None }
+        sum = sum * 31 + w
+        k = w % 4294967296
+    }
+    .None
+}
+
+/// Sends the message that `make` returns, and waits for its answer. Meanwhile the actor keeps its state and gets no
+/// other message, and its task waits too. An actor that passes its ticket on to another one does not wait for it, so a
+/// circle through such a ticket ends only when the time is over.
+pub fn ask<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(
+    a: Actors<S, M, R>, me: Me, to: u64, within: u64, make: |move Ticket| -> M,
+) -> R needs { std.sys.Clock } fails { NoAnswer } {
+    let number = next(a.questions) % 4294967295
+    let mark = number * 4294967296 + to
+    if me.who != NOBODY {
+        // First the mark and then the look: of several actors that close a circle at once, the last one sees it.
+        set(a.asks, me.who, mark)
+        // An answer can arrive during the look. A circle that is the same twice existed in between.
+        if circle(a.asks, to, me.who) is .Some(x) {
+            if circle(a.asks, to, me.who) is .Some(y) { if x == y { clear(a.asks, me.who, mark); fail .Circle } }
+        }
+    }
+    send(a, to, make(Ticket { who: me.who, task: me.task, number }))
+    let end = std.sys.Clock.now() + within
+    while true {
+        let now = std.sys.Clock.now()
+        match std.sync.Channel.recv_timeout(a.answers[me.task], if end > now { end - now } else { 0 }) {
+            // Another number is a late answer to an earlier question.
+            .Ok((of, got)) => if of == number { return got },
+            .Err(_) => break,
+        }
+    }
+    if me.who != NOBODY { clear(a.asks, me.who, mark) }
+    fail .Late
+}
+
+/// Answers the question that `t` came with. Does nothing if the one who asked has stopped waiting.
+pub fn answer<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(a: Actors<S, M, R>, t: Ticket, move with: R) {
+    if t.who != NOBODY {
+        let w = seen(a.asks, t.who)
+        if w / 4294967296 == t.number { clear(a.asks, t.who, w) }
+    }
+    let _ = std.sync.Channel.try_send(a.answers[t.task], (t.number, move with))
+}
+
+/// Handles up to `TURN` messages of one actor. Only one task has the actor's state at a time, so `handle` can wait and
+/// needs no lock. Messages that come meanwhile stay in the mailbox.
+fn turn<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(a: Actors<S, M, R>, task: u64, who: u64, handle: |Actors<S, M, R>, Me, mut S, move M| -> () from {}) {
+    let (held, mail) = a.slots[who].with { mut s => (std.mem.replace(mut s.state, .None), std.mem.replace(mut s.mail, std.VecDeque.new<M>())) }
+    let .Some(state) = move held else { assert false; return }
+    let done = 0u64
+    while done < TURN {
+        match mail.pop_front() {
+            .Some(m) => { handle(a, Me { who, task }, mut state, move m); done = done + 1 },
+            .None => break,
+        }
+    }
+    let parcel = std.sync.Mutex.new((Option<S>.Some(move state), move mail))
+    let again = a.slots[who].with { mut s =>
+        parcel.with { mut p =>
+            s.state = std.mem.replace(mut p.0, .None)
+            while p.1.pop_back() is .Some(m) { s.mail.push_front(move m) }
+        }
+        s.queued = !s.mail.is_empty()
+        s.queued
+    }
+    let _ = std.sync.Mutex.into_inner(move parcel)
+    if again { let _ = std.sync.Channel.try_send(a.ready, who) }
+    add(a.turns, 1)
+    subtract(a.open, done)
+}
+
+fn work<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(a: Actors<S, M, R>, task: u64, handle: |Actors<S, M, R>, Me, mut S, move M| -> () from {}) {
+    try { while true { turn(a, task, std.sync.Channel.recv(a.ready)?, handle) } } catch { std.sync.ChannelClosed => () }
+}
+
+/// Runs the actors while `feed` runs and until every message is handled. Starts `few` tasks, and more when actors have
+/// to wait for one, up to the number that `new` got. On fibers `few` should be at least twice the number of cores,
+/// because fewer tasks can start on only some of the threads. Returns how many it started.
+pub fn run<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(
+    h: House<S, M, R>, few: u64, handle: |Actors<S, M, R>, Me, mut S, move M| -> () from {}, feed: |Actors<S, M, R>, Me| -> () from {},
+) -> u64 needs { std.tasks.Tasks } {
+    let a: Actors<S, M, R> = Actors { slots: h.slots.view_of(), ready: h.ready, open: h.open, turns: h.turns, asks: h.asks.view_of(), answers: h.answers.view_of(), questions: h.questions }
+    let most = h.answers.len() - 1
+    let started = 0u64
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let fed = std.sync.Atomic.new(false)
+        let feeder = fork { feed(a, Me { who: NOBODY, task: most }); fed.store(true, .Release) }
+        let turns = 0u64
+        let total = 0u64
+        let extra = std.num.min(few, most)
+        while !fed.load(.Acquire) || value(a.open) != 0 {
+            for k in total..total + extra { tasks.push(fork { work(a, k, handle) }) }
+            total = total + extra
+            let _ = try { std.tasks.sleep(std.time.millis(1))? }
+            let now = value(a.turns)
+            let waiting = std.sync.Channel.len(a.ready)
+            // More actors wait than had a turn in the last millisecond.
+            let room = if most > total { most - total } else { 0 }
+            extra = if waiting > now - turns { std.num.min(waiting, std.num.min(256, room)) } else { 0 }
+            turns = now
+        }
+        std.sync.Channel.close(a.ready)
+        feeder.join_ok()
+        started = total
+        for t in move tasks { t.join_ok() }
+    }
+    started
+}
+
+/// Ends the actors, and gives each state to `last`.
+pub fn end<S: std.Portable + std.Storable, M: std.Portable + std.Storable, R: std.Portable + std.Storable>(move h: House<S, M, R>, last: (u64, move S) -> ()) {
+    let House { slots, ready, answers, .. } = move h
+    std.sync.Channel.release(move ready)
+    for c in move answers { std.sync.Channel.release(move c) }
+    let i = 0u64
+    for m in move slots {
+        let Slot { state, .. } = std.sync.Mutex.into_inner(move m)
+        if move state is .Some(s) { last(i, move s) }
+        i = i + 1
+    }
+}

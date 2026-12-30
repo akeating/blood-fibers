@@ -1,0 +1,177 @@
+/// The same pages on Blood's own tasks, for `/one` and `/file`. A worker does the short calls. A page that needs the slow
+/// store is then handed over to an actor, and no task waits for the store. The server sends the status before that, so a
+/// store that fails ends in a reply that is cut off.
+namespace site
+
+const MAX_PAGES: u64 = 20000
+const TASKS: u64 = 24
+
+/// What the server knows of a reply that it has promised, by the number of the request.
+@derive(Copy)
+enum Reply { Waiting, Ready { n: u64 }, Failed }
+
+struct Page { request: u64, sum: u64 }
+
+enum Step { Begin { request: u64, sum: u64, id: str }, Answer { text: Option<str> } }
+
+fn settle(replies: std.sync.Mutex<std.BTreeMap<u64, Reply>>, server: http.ServerHandle, request: u64, reply: Reply) {
+    // A client that has left took its entry with it.
+    replies.with { mut m => if m.remove(request) is .Some(_) { m.insert(request, reply) } }
+    server.wake()
+}
+
+fn on_page(l: Line, replies: std.sync.Mutex<std.BTreeMap<u64, Reply>>, server: http.ServerHandle, store_port: u16, who: u64, mut p: Page, move step: Step) {
+    match move step {
+        .Begin { request, sum, id } => {
+            p = Page { request, sum }
+            tell(l, .Call { who, url: "http://127.0.0.1:$store_port/object/$id" })
+        },
+        .Answer { text } => {
+            let got: Option<u64> = try { std.num.parse_u64((text ?? "").trim())? }
+            let reply: Reply = match got { .Some(n) => .Ready { n: p.sum + n }, .None => .Failed }
+            settle(replies, server, p.request, reply)
+            tell(l, .Ended { who })
+        },
+    }
+}
+
+fn obey(a: act.Actors<Page, Step, ()>, mut c: Calls, mut free: Vec<u64>, full: |u64| -> (), move w: Word) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move w {
+        .Page { request, sum, id } => match std.Vec.try_pop(mut free) {
+            .Some(who) => act.send(a, who, .Begin { request, sum, id: move id }),
+            .None => full(request),
+        },
+        .Call { who, url } => if !start(mut c, who, url) { act.send(a, who, .Answer { text: .None }) },
+        .Ended { who } => free.push(who),
+    }
+}
+
+/// Starts pages and calls, and tells a page when its answer is there.
+fn watch(a: act.Actors<Page, Step, ()>, words: std.sync.Channel<Word>, mut c: Calls, full: |u64| -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let free: Vec<u64> = []
+    for k in 0..MAX_PAGES { free.push(MAX_PAGES - 1 - k) }
+    while true {
+        while true {
+            let w: Word = try { std.sync.Channel.try_recv(words)? } catch { std.sync.TryRecvError.Closed => return, std.sync.TryRecvError.Empty => break }
+            obey(a, mut c, mut free, full, move w)
+        }
+        go_on(mut c, { who, move text => act.send(a, who, .Answer { text: move text }) })
+        let _ = c.core.poll_once(.None)?
+        go_on(mut c, { who, move text => act.send(a, who, .Answer { text: move text }) })
+    }
+}
+
+layer SplitRoutes(replies: std.sync.Mutex<std.BTreeMap<u64, Reply>>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/one/{id}", 1, .Worker {})?
+        b.add_with_plan(.Get, "/file/{id}", 3, .Worker {})?
+        // How many replies are promised and not sent yet, for compare/split_checks.py.
+        b.add_with_plan(.Get, "/promised", 4, .Worker {})?
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.text(500, "no worker"))
+    }
+    /// The server asks for the rest of a reply here, after each `wake`.
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key = meta.request_id
+        match replies.with({ m => m.get_cloned(key) ?? Reply.Failed }) {
+            .Waiting => .Wait,
+            .Ready { n } => { out.push_str("$n"); .Done },
+            .Failed => .Abort,
+        }
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let key = meta.request_id
+        replies.with { mut m => { let _ = m.remove(key) } }
+    }
+}
+
+/// Does the short part of a page. A page that needs the store is handed over, which frees the worker.
+layer SplitSite(folder: str, db: std.sync.Channel<std.os.Fd>, cache: std.sync.Channel<std.os.Fd>, words: std.sync.Channel<Word>, bell: std.sys.Waker, replies: std.sync.Mutex<std.BTreeMap<u64, Reply>>): http.WorkerHandler
+    needs { std.sys.Fs, std.sys.Net }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 4 { return http.Outcome.Reply(http.Response.text(200, "${replies.with({ m => m.len() })}")) }
+        let id = req.param(0) ?? "0"
+        let answer: Option<u64> = try { if meta.route_id == 1 { short(db, cache, id)? } else { read_price(folder, id)? } }
+        let n = answer ?? return http.Outcome.Reply(http.Response.text(503, "busy"))
+        if meta.route_id != 1 || !uses_store(id) { return http.Outcome.Reply(http.Response.text(200, "$n")) }
+        let request = meta.request_id
+        replies.with { mut m => m.insert(request, .Waiting) }
+        tell(Line { words, bell }, .Page { request, sum: n, id: id.clone() })
+        http.Outcome.Pull { head: http.ResponseHead.ok() }
+    }
+}
+
+fn run_pages(words: std.sync.Channel<Word>, bell: std.sys.Waker, core: std.sync.Mutex<Option<http.ClientReactorCore>>, config: http.ClientReactorConfig, replies: std.sync.Mutex<std.BTreeMap<u64, Reply>>, server: http.ServerHandle, store_port: u16)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let house = act.new<Page, Step, ()>(MAX_PAGES, TASKS, { _ => Page { request: 0, sum: 0 } })
+    let _ = act.run(house, TASKS, { _, me, mut p, move step => on_page(Line { words, bell }, replies, server, store_port, me.who, mut p, move step) }, { a, _ => {
+        let parcel = std.sync.Mutex.new(Option<http.ClientReactorCore>.None)
+        core.with { mut x => parcel.with { mut y => std.mem.swap(mut x, mut y) } }
+        match std.sync.Mutex.into_inner(move parcel) {
+            .Some(k) => {
+                let c = Calls { core: move k, config, who: [], round: [], text: [], body: std.Vec.new_linear<Option<http.BodyHandle>>() }
+                try { watch(a, words, mut c, { request => settle(replies, server, request, .Failed) })? } catch { std.sys.IoError { .. } => () }
+                let Calls { core: last, body, .. } = move c
+                std.Vec.drain_with(move body, { move b => match move b { .Some(h) => { let _ = last.submit_close(move h, true, std.sys.Clock.now()) }, .None => () } })
+                last.shutdown()
+            },
+            .None => (),
+        }
+    } })
+    act.end(move house, { _, move _ => () })
+}
+
+fn serve_split(folder: str, db_port: u16, store_port: u16, workers: u64, connections: u64)
+    needs { std.tasks.Tasks, std.sys.Host }
+    fails { std.sys.IoError, http.WorkerLimitExceeded }
+{
+    let config = http.WorkerConfig { workers: if workers == 0 { 100 } else { workers }, offload: http.OffloadOptions { max_in_flight: 20000 } }
+    let pool = http.WorkerPool.new(config)?
+    defer pool.release()
+    let db = open_all(connections, db_port)
+    defer std.sync.Channel.close_drain(move db, { move s => std.sys.Net.close_quiet(move s) })
+    let cache = open_all(100, db_port)
+    defer std.sync.Channel.close_drain(move cache, { move s => std.sys.Net.close_quiet(move s) })
+    let words = std.sync.Channel.unbounded<Word>()
+    defer std.sync.Channel.release(move words)
+    let outside = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    let client = http.ClientReactorCore.open(outside)?
+    let woken = try client.waker(std.sys.WAKE_TOKEN)
+    let bell = match move woken { .Ok(b) => move b, .Err(e) => { client.shutdown(); fail e } }
+    defer std.sys.Waker.release(move bell)
+    let core = std.sync.Mutex.new(Option<http.ClientReactorCore>.Some(move client))
+    let replies = std.sync.Mutex.new(std.BTreeMap.new<u64, Reply>())
+    let ended: Option<()> = try serve_pages(folder, db, cache, store_port, pool, config.workers, words, bell, core, outside, replies)
+    let _ = std.sync.Mutex.into_inner(move replies)
+    match std.sync.Mutex.into_inner(move core) { .Some(c) => c.shutdown(), .None => () }
+    if ended is .None { std.sys.Stdio.eprintln("the server did not start") }
+}
+
+fn serve_pages(folder: str, db: std.sync.Channel<std.os.Fd>, cache: std.sync.Channel<std.os.Fd>, store_port: u16, pool: http.WorkerPool, workers: u64,
+    words: std.sync.Channel<Word>, bell: std.sys.Waker, core: std.sync.Mutex<Option<http.ClientReactorCore>>, outside: http.ClientReactorConfig, replies: std.sync.Mutex<std.BTreeMap<u64, Reply>>)
+    needs { std.tasks.Tasks, std.sys.Host }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, SplitRoutes(replies), SplitSite(folder, db, cache, words, bell, replies) } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        std.sys.Stdio.eprintln("port ${server.port()}, ${workers} workers")
+        scope {
+            let work = fork { pool.run() }
+            let pages = fork { run_pages(words, bell, core, outside, replies, handle, store_port) }
+            let ended: Option<()> = provide { http.WorkerLane.FromPool(pool) } { try { server.run()? } }
+            if ended is .None { std.sys.Stdio.eprintln("the server ended") }
+            pool.close()
+            std.sync.Channel.close(words)
+            std.sys.Waker.wake(bell)
+            work.join_ok()
+            pages.join_ok()
+        }
+    }
+}

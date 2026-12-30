@@ -1,0 +1,170 @@
+namespace fibers
+
+/// Sends back what arrives until the client finishes.
+fn echo(s: Socket) needs { Fib } fails { std.os.Errno } {
+    let buffer: Vec<u8> = Vec.filled<u8>(4096, 0)
+    while true {
+        let n = s.read(mut buffer)?
+        if n == 0 { return }
+        s.write(buffer[0..n])?
+    }
+}
+
+fn echo_each(l: Listener) needs { Fib } {
+    while true {
+        match move (try { l.accept()? } catch { std.os.Errno { .. } => Option<Socket>.None }) {
+            .Some(s) => {
+                try { echo(s)? } catch { std.os.Errno { .. } => {} }
+                Socket.release(move s)
+            }
+            .None => return
+        }
+    }
+}
+
+/// Sends one byte and returns the reply, or 0 if there was an error or no reply within 5 seconds.
+fn ping(port: u16, byte: u8) -> u8 needs { Fib } {
+    try {
+        let s = Socket.connect(port)?
+        // Frees the port number, so that repeated test runs do not use them all up.
+        defer Socket.abort(move s)
+        let one: Vec<u8> = [byte]
+        s.write(one)?
+        one[0] = 0
+        let _ = s.read_within(mut one, 5000)?
+        one[0]
+    } catch { std.os.Errno { .. } => 0u8 }
+}
+
+fn open() -> Option<Listener> needs { Fib } {
+    try { Option.Some(Listener.open(0)?) } catch { std.os.Errno { .. } => Option<Listener>.None }
+}
+
+fn port_of(l: Listener) -> u16 needs { Fib } { try { l.port()? } catch { std.os.Errno { .. } => 0u16 } }
+
+test "several fibers share one listener, and stop ends them all" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let good = std.sync.Atomic.new(0u32)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            // macOS queues at most 128 connections and resets the rest, so stay below that.
+            let left = std.sync.Atomic.new(100u32)
+            run(110) { i =>
+                if i < 10 { echo_each(l) } else {
+                    if ping(port, 65) == 65 { let _ = good.fetch_add(1, .SeqCst) }
+                    if left.fetch_sub(1, .SeqCst) == 1 { l.stop() }
+                }
+            }
+            Listener.release(move l)
+        }
+        assert good.load(.SeqCst) == 100
+    }
+}
+
+/// Connects to `port`. None if that failed.
+fn dial(port: u16) -> Option<Socket> needs { Fib } {
+    try { Option.Some(Socket.connect(port)?) } catch { std.os.Errno { .. } => Option<Socket>.None }
+}
+
+test "a writer and a reader share one socket and wait for each other" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let total: u64 = 8000000
+        let received = std.sync.Atomic.new(0u64)
+        let wrong = std.sync.Atomic.new(0u64)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            // A socket is an owned value, so it can travel through a channel.
+            let dialled = Channel.new<Socket>(1)
+            run(1) { _ => if dial(port) is .Some(s) { if dialled.send(move s) is .Some(back) { Socket.release(move back) } } }
+            if (try { Option.Some(dialled.recv()?) } catch { std.sync.ChannelClosed => Option<Socket>.None }) is .Some(s) {
+                run(3) { i =>
+                    if i == 0 { echo_each(l) }
+                    else if i == 1 {
+                        // Far more than the system buffers, so this must pause until the echo is read.
+                        let data: Vec<u8> = Vec.with_capacity(total)
+                        for n in 0..total { data.push((n % 251).to_u8()) }
+                        try { s.write(data)?; s.end_writing()? } catch { std.os.Errno { .. } => {} }
+                    } else {
+                        let buffer: Vec<u8> = Vec.filled<u8>(65536, 0)
+                        let at: u64 = 0
+                        try {
+                            while true {
+                                let n = s.read(mut buffer)?
+                                if n == 0 { break }
+                                for k in 0..n { if buffer[k] != ((at + k) % 251).to_u8() { let _ = wrong.fetch_add(1, .SeqCst) } }
+                                at = at + n
+                            }
+                        } catch { std.os.Errno { .. } => {} }
+                        received.store(at, .SeqCst)
+                        l.stop()
+                    }
+                }
+                Socket.release(move s)
+            }
+            Channel.release_with(move dialled) { move s => Socket.release(move s) }
+            Listener.release(move l)
+        }
+        assert received.load(.SeqCst) == total
+        assert wrong.load(.SeqCst) == 0
+    }
+}
+
+test "connecting to a closed port fails with ECONNREFUSED" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let code = std.sync.Atomic.new(0i32)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            Listener.release(move l)
+            run(1) { _ => try { Socket.release(Socket.connect(port)?) } catch { std.os.Errno { code: c } => code.store(c, .SeqCst) } }
+        }
+        assert code.load(.SeqCst) == 61
+    }
+}
+
+test "a silent client and a busy fiber do not hold up another client" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let reply = std.sync.Atomic.new(0u32)
+        let busy_turns = std.sync.Atomic.new(0u64)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            run(5) { i =>
+                if i < 2 { echo_each(l) }
+                else if i == 2 {
+                    // Never sends. Holds its connection until the other client has its reply.
+                    if dial(port) is .Some(s) {
+                        while reply.load(.SeqCst) == 0 { Fib.sleep_ms(1) }
+                        Socket.release(move s)
+                    }
+                }
+                else if i == 3 { while reply.load(.SeqCst) == 0 { let _ = busy_turns.fetch_add(1, .SeqCst); Fib.yield_now() } }
+                else {
+                    Fib.sleep_ms(5)
+                    reply.store(ping(port, 66).to_u32() + 1, .SeqCst)
+                    l.stop()
+                }
+            }
+            Listener.release(move l)
+        }
+        assert reply.load(.SeqCst) == 67
+        assert busy_turns.load(.SeqCst) > 0
+    }
+}
+
+test "clients that leave before they are accepted do not end the accept loop" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let reply = std.sync.Atomic.new(0u32)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            run(2) { i =>
+                // One loop serves everyone, so one early exit would leave the last client without a reply.
+                if i == 0 { Fib.sleep_ms(20); echo_each(l) } else {
+                    for _ in 0..50 { if dial(port) is .Some(s) { Socket.abort(move s) } }
+                    reply.store(ping(port, 67).to_u32(), .SeqCst)
+                    l.stop()
+                }
+            }
+            Listener.release(move l)
+        }
+        assert reply.load(.SeqCst) == 67
+    }
+}

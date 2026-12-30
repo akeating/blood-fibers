@@ -1,0 +1,238 @@
+/// Files, name lookup, pipes and child processes in tasks of `FiberTasks`. A named pipe makes a file call wait
+/// for as long as a test wants: opening one to read waits until something opens it to write.
+namespace demo
+
+fn shell(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match done { .Some(o) => o.stdout.clone(), .None => "failed" }
+}
+
+/// How many of the tasks returned true.
+fn count(move all: Vec<std.tasks.Task<bool, std.tasks.NoError>>) -> u64 needs { std.tasks.Tasks } {
+    let right = 0u64
+    for t in move all { if std.tasks.Task.join_ok(move t) { right = right + 1 } }
+    right
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? "failed"
+}
+
+fn put(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str(text)))).is_ok()
+}
+
+fn lookups(n: u64) -> u64 needs { std.sys.Dns, std.tasks.Tasks } {
+    let found = 0u64
+    scope {
+        let all = []
+        for _ in 0..n { all.push(fork { match try std.sys.Dns.resolve("localhost") { .Ok(a) => a.len() > 0, .Err(_) => false } }) }
+        found = count(move all)
+    }
+    found
+}
+
+/// The first write to a pipe. Waits in `open` for a writer, and doesn't wait for the pipe's end: macOS 27.3 sometimes
+/// leaves a reader waiting after the last writer has closed. A C program without Blood showed the same.
+fn first_line(path: str) -> str needs { std.sys.Fs } {
+    let got = std.bytes.Bytes.with_capacity(64)
+    let read = try {
+        let pipe = std.sys.Fs.open(path, .Read)?
+        let n = try std.sys.Fs.read_some(pipe, mut got)
+        std.sys.Fs.close(move pipe)?
+        n.is_ok()
+    } catch { std.sys.IoError { .. } => false }
+    if !read { return "failed" }
+    let text: Option<str> = try got.to_str()
+    text ?? "failed"
+}
+
+/// `readers` tasks open an empty pipe each, and wait. Another task then writes to the pipes, the last one first,
+/// so that every reader needs a thread at the same time. Returns how many readers got their own text.
+fn pipes(dir: str, name: str, readers: u64) -> u64 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let _ = shell("cd '$dir' && for i in $$(seq 0 ${readers - 1}); do mkfifo $name$$i; done")
+    let right = 0u64
+    scope {
+        let all = []
+        for i in 0..readers { all.push(fork { first_line("$dir/$name$i") == "text $i\n" }) }
+        let writer = fork { shell("cd '$dir' && for i in $$(seq 0 ${readers - 1}); do n=$$((${readers - 1} - i)); echo text $$n > $name$$n; done; echo done") }
+        assert std.tasks.Task.join_ok(move writer) == "done\n"
+        right = count(move all)
+    }
+    right
+}
+
+/// `n` tasks each write, read, copy and remove a file of their own, inside an open arena.
+fn files(dir: str, n: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let right = 0u64
+    scope {
+        let all = []
+        for i in 0..n { all.push(fork { provide { std.mem.Arena } { one_file(dir, i) } }) }
+        right = count(move all)
+    }
+    right
+}
+
+fn one_file(dir: str, i: u64) -> bool needs { std.sys.Fs, std.mem.Arena } {
+    let marks = std.slice.new<u64>(20, i)
+    let path = "$dir/f$i"
+    let text = "file $i ".repeat(1 + i % 50)
+    let wrote = put(path, text)
+    let same = text_of(path) == text
+    let copied = match try std.sys.Fs.copy_file_with(path, "$path.b", std.sys.CopyOptions {}) { .Ok(b) => b, .Err(_) => 0 }
+    let gone = (try std.sys.Fs.remove(path)).is_ok() && text_of(path) == "failed"
+    for m in marks { if m != i { return false } }
+    wrote && same && copied == text.len() && gone && text_of("$path.b") == text
+}
+
+test "name lookups on fibers" {
+    provide { std.sys.Dns.Live, std.tasks.FiberTasks } { assert lookups(40) == 40 }
+}
+
+test "a file call that waits holds up only its own task" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.tasks.FiberTasks } {
+        let dir = std.test.TempDir.with_prefix("helpers")?
+        assert pipes(dir.path(), "a", 30) == 30
+        // The helpers of the first round are idle now, and too few for the second one.
+        assert pipes(dir.path(), "b", 90) == 90
+        dir.close()?
+    }
+}
+
+test "files in many tasks with open arenas" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.FiberTasks } {
+        let dir = std.test.TempDir.with_prefix("helpers")?
+        assert files(dir.path(), 700) == 700
+        dir.close()?
+    }
+}
+
+/// What a file call answers, as text, with the number of allocations it made.
+fn answers(dir: str) -> str needs { std.sys.Fs } {
+    let before = std.perf.heap_allocs()
+    let all: Vec<str> = []
+    let into = std.bytes.Bytes.new()
+    all.push(show(try std.sys.Fs.read_into("$dir/none", mut into)))
+    all.push(show(try std.sys.Fs.read_into(dir, mut into)))
+    all.push(show(try std.sys.Fs.read_into("$dir/a", mut into)))
+    all.push("${into.len()}")
+    all.push(show(try std.sys.Fs.make_dir_all("$dir/a/b")))
+    all.push(show(try std.sys.Fs.remove_tree("$dir/none")))
+    all.push(match try std.sys.Fs.resolve("$dir/./x/../a") { .Ok(p) => p.clone(), .Err(e) => "${e.kind}" })
+    all.push(match try std.sys.Fs.resolve("$dir/none/a") { .Ok(p) => p.clone(), .Err(e) => "${e.kind}" })
+    all.push(match try std.sys.Fs.list(dir) { .Ok(l) => "${l.len()}", .Err(e) => "${e.kind}" })
+    all.push(match try std.sys.Fs.list("$dir/a") { .Ok(l) => "${l.len()}", .Err(e) => "${e.kind}" })
+    all.push("${std.perf.heap_allocs() - before} allocations")
+    let text = ""
+    for a in all { text.push(a); text.push(", ") }
+    text
+}
+
+fn show(r: Result<(), std.sys.IoError>) -> str { match r { .Ok(_) => "ok", .Err(e) => "${e.kind}" } }
+
+@budget(max_heap_allocs: 60)
+fn limited_read(path: str) -> u64 needs { std.sys.Fs } { text_of(path).len() }
+
+/// `n` tasks each run a program that sleeps for `ms`.
+fn sleepers_outside(n: u64, ms: u64) -> u64 needs { std.sys.Process, std.tasks.Tasks } {
+    let right = 0u64
+    scope {
+        let all = []
+        for i in 0..n { all.push(fork { shell("sleep 0.$ms; echo $i; echo $i >&2") == "$i\n" }) }
+        right = count(move all)
+    }
+    right
+}
+
+test "file calls answer and allocate the same on a fiber" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("helpers")?
+        let path = dir.path().clone()
+        assert put("$path/a", "0123456789") && (try std.sys.Fs.make_dir_all("$path/x/y")).is_ok()
+        let plain = answers(path)
+        let on_fiber = ""
+        provide { std.tasks.FiberTasks } { scope { let t = fork { answers(path) }; on_fiber = std.tasks.Task.join_ok(move t) } }
+        assert on_fiber == plain
+        assert plain.contains("Is a directory, ok, 10, File exists")
+        provide { std.tasks.FiberTasks } {
+            scope {
+                let t = fork { limited_read("$path/a") }
+                let u = fork { let kept: Vec<Vec<u64>> = []; for n in 0u64..2000 { kept.push([n, n]) }; kept.len() }
+                assert std.tasks.Task.join_ok(move t) == 10
+                assert std.tasks.Task.join_ok(move u) == 2000
+            }
+        }
+        dir.close()?
+    }
+}
+
+test "child processes that sleep run side by side" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.FiberTasks } {
+        let start = std.sys.Clock.now()
+        assert sleepers_outside(20, 300) == 20
+        // One after another they would take 6 seconds.
+        assert std.sys.Clock.now() - start < 4000000000
+    }
+}
+
+test "a child process that runs too long is stopped while others wait" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.FiberTasks } {
+        let start = std.sys.Clock.now()
+        let stopped = 0u64
+        scope {
+            let all = []
+            for _ in 0u64..10 {
+                all.push(fork {
+                    let cmd = std.sys.command("/bin/sleep")
+                    std.sys.arg(mut cmd, "30")
+                    std.sys.timeout(mut cmd, 200000000)
+                    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+                    done is .None
+                })
+            }
+            stopped = count(move all)
+        }
+        assert stopped == 10 && std.sys.Clock.now() - start < 5000000000
+    }
+}
+
+/// The longest time between two ticks of a clock that should tick `n` times, once each millisecond.
+fn longest_gap(n: u64) -> u64 needs { std.sys.Clock } {
+    let gap = 0u64
+    let last = std.sys.Clock.now()
+    for _ in 0..n {
+        std.sys.Clock.sleep(std.time.millis(1))
+        let now = std.sys.Clock.now()
+        if now - last > gap { gap = now - last }
+        last = now
+    }
+    gap
+}
+
+test "a child process that closes its output and goes on holds up only its own task" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.FiberTasks } {
+        let right = 0u64
+        let gap = 0u64
+        scope {
+            let all = []
+            let ticker = fork { longest_gap(300) }
+            for _ in 0u64..10 {
+                all.push(fork {
+                    let cmd = std.sys.command("/bin/sh")
+                    std.sys.arg(mut cmd, "-c")
+                    std.sys.arg(mut cmd, "echo out; exec >&- 2>&-; sleep 0.4")
+                    std.sys.timeout(mut cmd, 5000000000)
+                    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+                    match done { .Some(o) => o.stdout == "out\n", .None => false }
+                })
+            }
+            right = count(move all)
+            gap = std.tasks.Task.join_ok(move ticker)
+        }
+        assert right == 10 && gap < 200000000
+    }
+}

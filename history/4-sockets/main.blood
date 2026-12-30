@@ -1,0 +1,60 @@
+namespace fibers4
+
+extern service Fib {
+    fn spawn(kind: u32, fd: i32) = "fib_spawn";
+    fn run() = "fib_run";
+    fn listen() -> i32 = "fib_listen";
+    fn port(listener: i32) -> u32 = "fib_port";
+    fn accept(listener: i32) -> i32 = "fib_accept";
+    fn read(fd: i32, mut into: [u8]) -> i64 = "fib_read";
+    fn write(fd: i32, data: [u8]) -> i64 = "fib_write";
+    fn close(fd: i32) = "fib_close";
+    fn most() -> u32 = "fib_most";
+    fn waits() -> u64 = "fib_waits";
+    fn peak_mb() -> u64 = "fib_peak_mb";
+}
+
+const KIND_ACCEPT: u32 = 0
+const KIND_CLIENT: u32 = 1
+const CONNECTIONS: u64 = 2000
+
+/// Starts one fiber per connection.
+fn accept_all(listener: i32) needs { Fib } {
+    for _ in 0..CONNECTIONS {
+        let fd = Fib.accept(listener)
+        if fd < 0 { return }
+        Fib.spawn(KIND_CLIENT, fd)
+    }
+}
+
+/// Sends back everything it receives in upper case. `read` and `write` look like they block, but
+/// they pause only this fiber.
+fn shout(fd: i32) needs { Fib } {
+    let buffer: Vec<u8> = Vec.filled<u8>(1024, 0)
+    while true {
+        let n = Fib.read(fd, mut buffer)
+        if n <= 0 { break }
+        let len = n.to_u64()
+        for i in 0..len {
+            let b = buffer[i]
+            if b >= 97 && b <= 122 { buffer[i] = b - 32 }
+        }
+        if Fib.write(fd, buffer[0..len]) < 0 { break }
+    }
+    Fib.close(fd)
+}
+
+@export("blood_fiber_main")
+pub fn fiber_main(kind: u32, fd: i32) needs { Fib } {
+    if kind == KIND_ACCEPT { accept_all(fd) } else { shout(fd) }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Fib } {
+        let listener = Fib.listen()
+        std.sys.Stdio.write_out("${Fib.port(listener)}\n")?
+        Fib.spawn(KIND_ACCEPT, listener)
+        Fib.run()
+        std.sys.Stdio.write_out("server: most fibers at once ${Fib.most()}, socket waits ${Fib.waits()}, peak memory ${Fib.peak_mb()} MB\n")?
+    }
+}

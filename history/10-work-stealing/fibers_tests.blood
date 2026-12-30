@@ -1,0 +1,132 @@
+namespace fibers
+
+linear struct Request { text: Vec<u8>, reply: Sink<Vec<u8>> }
+linear enum Job { Shout(Request), Echo(Request) }
+
+fn open_job(move job: Job) -> Request { match move job { .Shout(r) => r, .Echo(r) => r } }
+fn drop_job(move job: Job) needs { Fib } { let Request { reply, .. } = open_job(move job); Sink.release(move reply) }
+fn drop_number(move _n: u64) {}
+
+/// Reads one result after `run` has returned. None if there isn't one.
+fn take<T>(results: std.sync.Channel<T>) -> Option<T> {
+    match results.try_recv() { .Ok(v) => Option.Some(v), .Err(_) => Option<T>.None }
+}
+
+/// Serves requests until the inbox closes, changing each text in place.
+fn worker(inbox: Channel<Job>) needs { Fib } {
+    while true {
+        let job = try { inbox.recv()? } catch { std.sync.ChannelClosed => return }
+        let loud = job is .Shout(_)
+        let Request { text, reply } = open_job(move job)
+        if loud { for i in 0..text.len() { if text[i] >= 97 && text[i] <= 122 { text[i] = text[i] - 32 } } }
+        let _ = reply.send(move text)
+        Sink.release(move reply)
+    }
+}
+
+/// Sends `text` to the worker and waits for it to come back.
+fn ask(inbox: Channel<Job>, move text: Vec<u8>, loud: bool) -> Vec<u8> needs { Fib } {
+    let replies = Channel.new<Vec<u8>>(1)
+    let r = Request { text: move text, reply: replies.sink() }
+    if inbox.send(if loud { Job.Shout(move r) } else { Job.Echo(move r) }) is .Some(back) { drop_job(move back) }
+    let answer = try { replies.recv()? } catch { std.sync.ChannelClosed => [] }
+    Channel.release_with(move replies, drop_text)
+    answer
+}
+
+test "every fiber runs once" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let seen = std.sync.Channel.new<u32>(0)
+        run(1000) { i => { Fib.yield_now(); let _ = seen.try_send(i) } }
+        assert seen.len() == 1000
+        for i in 0..1000 { assert take(seen) == Option.Some(i.to_u32()) }
+        std.sync.Channel.release(move seen)
+    }
+}
+
+test "a receiver waits, and a sender waits for room" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ch = Channel.new<u64>(4)
+        let sums = std.sync.Channel.new<u64>(0)
+        run(3) { i =>
+            if i == 0 {
+                let sum: u64 = 0
+                for _ in 0..2000 { sum = sum + (try { ch.recv()? } catch { std.sync.ChannelClosed => 0 }) }
+                let _ = sums.try_send(sum)
+            } else {
+                for n in 0..1000 { let _ = ch.send(n) }
+            }
+        }
+        assert take(sums) == Option.Some(999000)
+        std.sync.Channel.release(move sums)
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "closing wakes a waiting receiver, and send returns the item" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ch = Channel.new<u64>(1)
+        let ended = std.sync.Channel.new<bool>(0)
+        run(2) { i =>
+            if i == 0 { let _ = ended.try_send(try { let _ = ch.recv()?; false } catch { std.sync.ChannelClosed => true }) } else { ch.close() }
+        }
+        assert take(ended) == Option.Some(true)
+        assert (ch.send(7) ?? 0) == 7
+        std.sync.Channel.release(move ended)
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "releasing the last sink closes the channel" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ch = Channel.new<u64>(1)
+        let ended = std.sync.Channel.new<u64>(0)
+        run(2) { i =>
+            if i == 0 {
+                let total: u64 = 0
+                while true { total = total + (try { ch.recv()? } catch { std.sync.ChannelClosed => { let _ = ended.try_send(total); return } }) }
+            } else {
+                let s = ch.sink()
+                for n in 0..10 { let _ = s.send(n) }
+                Sink.release(move s)
+            }
+        }
+        assert take(ended) == Option.Some(45)
+        std.sync.Channel.release(move ended)
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "an owned buffer travels between fibers without a copy" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let inbox = Channel.new<Job>(4)
+        let results = std.sync.Channel.new<(u64, bool)>(0)
+        run(2) { i =>
+            if i == 0 { worker(inbox) } else {
+                let text: Vec<u8> = Vec.filled<u8>(1048576, 97)
+                let before = std.perf.buffer_copies()
+                for _ in 0..100 { text = ask(inbox, move text, false) }
+                text = ask(inbox, move text, true)
+                let good = text.len() == 1048576 && text[0] == 65 && text[1048575] == 65
+                let _ = results.try_send((std.perf.buffer_copies() - before, good))
+                inbox.close()
+            }
+        }
+        let (copies, good) = take(results) ?? (1, false)
+        assert good
+        assert copies == 0
+        std.sync.Channel.release(move results)
+        Channel.release_with(move inbox) { move j => drop_job(move j) }
+    }
+}
+
+test "sleeping fibers wake in time order" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let order = std.sync.Channel.new<u32>(0)
+        run(3) { i => { Fib.sleep_ms((30 - i * 10).to_u64()); let _ = order.try_send(i) } }
+        assert take(order) == Option.Some(2)
+        assert take(order) == Option.Some(1)
+        assert take(order) == Option.Some(0)
+        std.sync.Channel.release(move order)
+    }
+}

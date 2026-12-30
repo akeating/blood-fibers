@@ -1,0 +1,8 @@
+Package {
+    name: "owned"
+    entry: "owned.main"
+    ffi: Ffi {
+        symbols: ["buffer_address"]
+        common: Link { c_sources: ["c/address.c"] }
+    }
+}

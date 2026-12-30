@@ -1,0 +1,14 @@
+--- a/rt/sync.blood
++++ b/rt/sync.blood
+@@ -1638,9 +1638,9 @@
+ /// unlimited or absent).
+ @overflow(trap)
+ priv fn total_os_threads_max_for_pids(cpus: u64, pids: u64) -> u64 {
+-    let base = max_u64(256, min_u64(cpus, POOL_MAX_SLOTS) * 16)
++    let base = max_u64(4096, min_u64(cpus, POOL_MAX_SLOTS) * 16)
+     let nproc = provide { std.os.Libc } { std.os.nproc_soft_limit() }
+-    let by_nproc = if nproc != 0 { min_u64(base, nproc / 4) } else { base }
++    let by_nproc = if nproc != 0 { min_u64(base, nproc) } else { base }
+     max_u64(1, if pids != 0 { min_u64(by_nproc, pids / 4) } else { by_nproc })
+ }
+ 

@@ -1,0 +1,9 @@
+// expect: may hold a stack or per-thread address
+namespace demo
+
+@inline(never)
+fn pausing_f(n: u64) -> u64 {
+    let m = std.sync.Mutex.new(n)
+    m.with { mut v => v = v + 1; std.pausing.pausing_point() }
+    std.sync.Mutex.into_inner(move m)
+}

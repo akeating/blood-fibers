@@ -1,0 +1,8 @@
+Package {
+    name: "fibers3"
+    entry: "fibers3.main"
+    ffi: Ffi {
+        symbols: ["fib_*", "blood_fiber_main"]
+        common: Link { c_sources: ["c/fib.c"] }
+    }
+}

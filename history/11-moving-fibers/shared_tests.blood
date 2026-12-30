@@ -1,0 +1,202 @@
+namespace fibers
+
+/// Visits a binary tree: fiber `i` starts fibers `2i` and `2i + 1`, down to `size - 1`.
+fn visit(i: u32, size: u32, count: std.sync.Atomic<u64>, sum: std.sync.Atomic<u64>) needs { Fib } {
+    let _ = count.fetch_add(1, .SeqCst)
+    let _ = sum.fetch_add(i.to_u64(), .SeqCst)
+    if i * 2 < size { Fib.spawn(i * 2); Fib.spawn(i * 2 + 1) }
+}
+
+test "spawned fibers all run once, in every kind of run" {
+    provide { Fib, std.tasks.PoolTasks } {
+        for kind in [0u32, 1, 2] {
+            let count = std.sync.Atomic.new(0u64)
+            let sum = std.sync.Atomic.new(0u64)
+            // Fiber 0 only starts the tree, at 1.
+            if kind == 0 { run(1) { i => if i == 0 { Fib.spawn(1) } else { visit(i, 16384, count, sum) } } }
+            else if kind == 1 { run_on(4, 1) { i => if i == 0 { Fib.spawn(1) } else { visit(i, 16384, count, sum) } } }
+            else { run_shared(4, 1) { i => if i == 0 { Fib.spawn(1) } else { visit(i, 16384, count, sum) } } }
+            assert count.load(.SeqCst) == 16383
+            assert sum.load(.SeqCst) == 134209536
+        }
+    }
+}
+
+test "a spawn always wakes a sleeping thread" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let turn = std.sync.Atomic.new(0u32)
+        run_shared(2, 1) { i =>
+            if i == 0 {
+                for n in 1u32..=5000 {
+                    Fib.spawn(n)
+                    // Holds this thread, so only the other one can start fiber n.
+                    while turn.load(.SeqCst) != n {}
+                }
+            } else { turn.store(i, .SeqCst) }
+        }
+        assert turn.load(.SeqCst) == 5000
+    }
+}
+
+test "free threads take over work that has not started" {
+    provide { Fib, std.tasks.PoolTasks } {
+        // Every fourth fiber is long, so `run_on` would put them all on thread 0.
+        let threads = Mutex.new([0u32, 0, 0, 0])
+        run_shared(4, 48) { i =>
+            if i % 4 == 0 && grind(10000) { threads.with { mut t => { let me = Fib.thread().to_u64(); t[me] = t[me] + 1 } } }
+        }
+        let t = Mutex.into_inner(move threads)
+        assert t[0] + t[1] + t[2] + t[3] == 12
+        // An even split is 3 each.
+        for n in t { assert n >= 2 && n <= 4 }
+    }
+}
+
+test "a fiber that has not started gets its turn even if others never wait" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let started = std.sync.Atomic.new(false)
+        run_shared(2, 3) { i =>
+            // Fibers 0 and 1 occupy both threads until fiber 2 has run.
+            if i < 2 { while !started.load(.SeqCst) { Fib.yield_now() } } else { started.store(true, .SeqCst) }
+        }
+        assert started.load(.SeqCst)
+    }
+}
+
+test "channels, sleeps and locks work between shared fibers" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ch = Channel.new<u64>(2)
+        let total = Mutex.new(0u64)
+        let senders = std.sync.Atomic.new(100u32)
+        run_shared(4, 108) { i =>
+            if i < 8 {
+                while true {
+                    let item = try { ch.recv()? } catch { std.sync.ChannelClosed => return }
+                    total.with { mut t => { let old = t; if item % 5 == 0 { Fib.yield_now() }; t = old + item } }
+                }
+            } else {
+                for n in 0u64..50 { if n % 10 == 0 { Fib.sleep_ms(1) }; let _ = ch.send(n) }
+                if senders.fetch_sub(1, .SeqCst) == 1 { ch.close() }
+            }
+        }
+        assert Mutex.into_inner(move total) == 122500
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "one fiber per connection, started as clients arrive" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let good = std.sync.Atomic.new(0u32)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            let accepted = Channel.new<Socket>(16)
+            let left = std.sync.Atomic.new(100u32)
+            // 0 accepts, 1 to 100 are clients, and each later number serves one connection.
+            run_shared(4, 101) { i =>
+                if i == 0 {
+                    while (try { l.accept()? } catch { std.os.Errno { .. } => Option<Socket>.None }) is .Some(s) {
+                        if accepted.send(move s) is .Some(back) { Socket.release(move back) }
+                        Fib.spawn(1000)
+                    }
+                } else if i <= 100 {
+                    if ping(port, 65) == 65 { let _ = good.fetch_add(1, .SeqCst) }
+                    if left.fetch_sub(1, .SeqCst) == 1 { l.stop() }
+                } else if (try { Option.Some(accepted.recv()?) } catch { std.sync.ChannelClosed => Option<Socket>.None }) is .Some(s) {
+                    try { echo(s)? } catch { std.os.Errno { .. } => {} }
+                    Socket.release(move s)
+                }
+            }
+            Channel.release_with(move accepted) { move s => Socket.release(move s) }
+            Listener.release(move l)
+        }
+        assert good.load(.SeqCst) == 100
+    }
+}
+
+test "fibers that mostly wait are spread over the sleeping threads" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let threads = Mutex.new([0u32, 0, 0, 0])
+        run_shared(4, 1) { i =>
+            if i == 0 { for n in 1u32..=30 { Fib.sleep_ms(1); Fib.spawn(n) } }
+            else { threads.with { mut t => { let me = Fib.thread().to_u64(); t[me] = t[me] + 1 } }; Fib.sleep_ms(200) }
+        }
+        let t = Mutex.into_inner(move threads)
+        assert t[0] + t[1] + t[2] + t[3] == 30
+        // The thread that spawns may get fewer. No thread should get most of them.
+        for n in t { assert n <= 15 }
+    }
+}
+
+test "every thread notices the end of a run" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ran = std.sync.Atomic.new(0u32)
+        // The last fiber often finishes just as the other thread is about to sleep.
+        for _ in 0..20000 {
+            run_shared(2, 1) { i =>
+                if i < 3 { Fib.spawn(i + 1) }
+                let _ = ran.fetch_add(1, .SeqCst)
+            }
+        }
+        assert ran.load(.SeqCst) == 80000
+    }
+}
+
+test "an old fiber is not left behind by newer ones" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ran = std.sync.Atomic.new(false)
+        let ran_after = std.sync.Atomic.new(0u32)
+        // A thread takes its newest fiber first, and each one here starts a newer one.
+        run_shared(1, 2) { i =>
+            if i == 1 { ran.store(true, .SeqCst) }
+            else if !ran.load(.SeqCst) && i < 10000 { ran_after.store(i, .SeqCst); Fib.spawn(i + 2) }
+        }
+        assert ran.load(.SeqCst)
+        assert ran_after.load(.SeqCst) < 1000
+    }
+}
+
+test "no fiber is lost or run twice while others take from a growing queue" {
+    provide { Fib, std.tasks.PoolTasks } {
+        for _ in 0..20 {
+            let runs: Vec<std.sync.Atomic<u32>> = []
+            for _ in 0..20000 { runs.push(std.sync.Atomic.new(0u32)) }
+            run_shared(8, 1) { i =>
+                let _ = runs[i.to_u64()].fetch_add(1, .SeqCst)
+                // Fiber 0 starts most of them. Some of those start one more.
+                if i == 0 { for n in 1u32..15000 { Fib.spawn(n) } }
+                else if i < 5000 { Fib.spawn(i + 15000) }
+            }
+            for i in 0u64..20000 { assert runs[i].load(.SeqCst) == if i == 15000 { 0u32 } else { 1u32 } }
+        }
+    }
+}
+
+test "waiting fibers wake as many threads as they need" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let started = std.sync.Atomic.new(0u32)
+        // All four must run at once, so a fiber that is left behind a busy thread hangs this test.
+        for _ in 0..2000 {
+            started.store(0, .SeqCst)
+            run_shared(4, 1) { i =>
+                if i == 0 { for n in 1u32..=3 { Fib.spawn(n) } }
+                let _ = started.fetch_add(1, .SeqCst)
+                while started.load(.SeqCst) < 4 {}
+            }
+        }
+        assert started.load(.SeqCst) == 4
+    }
+}
+
+test "a run does not end while a chain of fibers goes on" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ran = std.sync.Atomic.new(0u32)
+        // Only one or two fibers exist at a time, so the other threads keep checking for the end.
+        for _ in 0..20 {
+            run_shared(8, 1) { i =>
+                let _ = ran.fetch_add(1, .SeqCst)
+                if i < 9999 { Fib.spawn(i + 1) }
+            }
+        }
+        assert ran.load(.SeqCst) == 200000
+    }
+}

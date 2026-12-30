@@ -1,0 +1,237 @@
+diff --git a/compiler/llvm/llvm_unit.blood b/compiler/llvm/llvm_unit.blood
+index f64db4b..33fa198 100644
+--- a/compiler/llvm/llvm_unit.blood
++++ b/compiler/llvm/llvm_unit.blood
+@@ -243,8 +243,13 @@ priv fn emit_unit_body_in(
+ ) -> UnitEmission fails { Malformed, BodyGap } {
+     reset_type_tracking(mut e.memo, TypeTracking.On)
+     defer { reset_type_tracking(mut e.memo, TypeTracking.Off) }
+-    let ops = body_ops(f)
+     if f.counted is Option.None { fail Malformed { at: 4 } }
++    let cont_req: Option<ContSplitRequest> = Option<ContSplitRequest>.None
++    if pause_request(input, m, mut e.memo.abi, f)? is .Some((split, req)) {
++        f = split.clone()
++        cont_req = Option.Some(req.clone())
++    }
++    let ops = body_ops(f)
+     let n_leaves = input.leaves.len()
+     let has_leaves = n_leaves > 0
+     defer { e.memo.heap_clean = Vec.new() }
+@@ -344,6 +349,7 @@ priv fn emit_unit_body_in(
+         precomputed_cycles: cdec.cycles,
+         clmul_override: if spec { .Direct } else { .Auto },
+         clmul_twin_callees: if spec { cdec.all_twins.clone() } else { [] },
++        cont_req: move cont_req,
+     }
+     let body_def = match box_prim {
+         .Some(prim) => emit_std_box_primitive(mut e, mut run, m, prim)?
+diff --git a/compiler/llvm/pause_request.blood b/compiler/llvm/pause_request.blood
+new file mode 100644
+index 0000000..e354014
+--- /dev/null
++++ b/compiler/llvm/pause_request.blood
+@@ -0,0 +1,100 @@
++/// An experiment: decides which functions to split so that they can pause, and asks for it.
++///
++/// A function whose name starts with `pausing_` is split at every direct call to another such
++/// function. These stop the build, because a pause would not save or restore every function on the way:
++/// - a direct call to such a function from one with another name, unless it only forwards;
++/// - a call through a function value inside such a function;
++/// - an unsplit copy of such a function, made to be inlined elsewhere;
++/// - a function that [[cont_prepare_split]] refuses.
++///
++/// Not detected: a function with another name that calls a pausing one through a function value. It
++/// goes on with an empty result. Only [[std.pausing.start]] and [[std.pausing.resume]] may do that.
++namespace compiler;
++
++/// Whether a readable symbol (`@blood$<label>$<hash>`) names a function that may pause. A closure inside
++/// one has a symbol of its own, and is not split.
++priv fn pause_symbol(sym: str) -> bool { (sym.contains(".pausing_") || sym.contains("$$pausing_")) && !sym.contains("$$clos") }
++
++/// Whether a symbol names the function that asks for the pause. It needs no split: it only passes on
++/// the return, and has nothing to save.
++priv fn pause_is_point(sym: str) -> bool { sym.contains(".pausing_point") }
++
++priv fn pause_issue_name(k: FrameIssueKind) -> str {
++    match k {
++        .BorrowedRegAcrossSuspend | .BorrowedSlotAcrossSuspend => "it holds a borrow across a pause"
++        .AddressTakenSlotAcrossSuspend | .StackCaptureAcrossSuspend => "a pointer into its stack is live across a pause"
++        .TlsAddrAcrossSuspend => "a value that may hold a stack or per-thread address is live across a pause"
++        .CallBoundaryBorrow => "it lends a value to a function that may pause"
++        .UninitializedSlotAcrossSuspend => "a value that may be uninitialized is live across a pause"
++        .LinearLiveAcrossSuspend => "a linear value is live across a pause"
++        .MissingOwnership | .MalformedOwnership => "its ownership is not solved"
++        _ => "another layout rule refused it"
++    }
++}
++
++/// Whether `f` only reads its parameters, makes one call and returns the result, such as the wrapper
++/// Blood generates for a function used as a value. A pause passes through it: it returns the empty
++/// result, and is called again with arguments that the callee ignores and does not free.
++priv fn pause_only_forwards(f: BirFunction, site: SuspendCallSite) -> bool {
++    if f.blocks.len() != 1 { return false }
++    let b = f.blocks[0]
++    if site.inst_idx.to_u64() + 1 != b.insts.len() { return false }
++    for i in 0..site.inst_idx.to_u64() { if !(b.insts[i].op is BirOp.LoadPlace { .. } || b.insts[i].op is BirOp.TakeSlot { .. }) { return false } }
++    match (b.insts[site.inst_idx.to_u64()].op, b.term) {
++        (BirOp.Call { dst, .. }, BirTerminator.Return { value, .. }) => value == dst
++        _ => false
++    }
++}
++
++/// The direct calls `f` makes to the functions in `marked`.
++priv fn pause_sites(f: BirFunction, marked: Set<u32>) -> Vec<SuspendCallSite> {
++    let sites: Vec<SuspendCallSite> = []
++    for b in f.blocks {
++        for i in 0..b.insts.len() {
++            if b.insts[i].op is BirOp.Call { callee, .. } && marked.contains(callee) {
++                sites.push(SuspendCallSite { fn_def: f.def, block_id: b.id, inst_idx: i.to_u32() })
++            }
++        }
++    }
++    sites
++}
++
++priv fn pause_calls_value(f: BirFunction) -> bool {
++    for b in f.blocks { for inst in b.insts { if inst.op is BirOp.CallFn { .. } { return true } } }
++    false
++}
++
++/// The function to emit in place of `f`, with its request, or `None` if `f` never pauses.
++pub fn pause_request(input: UnitInput, m: BirModule, mut memo: AbiMemo, f: BirFunction) -> Option<(BirFunction, ContSplitRequest)> fails { BodyGap } {
++    let marked: Set<u32> = Set.new()
++    let called = ""
++    for c in input.callees { if pause_symbol(c.syms.fn_sym.raw) { let _ = marked.insert(c.def); called = c.syms.fn_sym.raw.clone() } }
++    let own: str = input.self_sym.fn_sym.raw.clone()
++    let own_marked = pause_symbol(own)
++    if own_marked { let _ = marked.insert(f.def) }
++    if marked.len() == 0 { return .None }
++    for l in input.leaves {
++        let copied = pause_sites(l.function, marked)
++        if copied.len() > 0 && !pause_is_point(l.sym) && !(copied.len() == 1 && pause_only_forwards(l.function, copied[0])) {
++            fail BodyGap { reason: "$own would inline ${l.sym}, which may pause: mark that one @inline(never)" }
++        }
++    }
++    if own_marked && !pause_is_point(own) && pause_calls_value(f) {
++        fail BodyGap { reason: "$own may pause, so it cannot call a function value: that function might pause too" }
++    }
++    let sites = pause_sites(f, marked)
++    if sites.len() == 0 || pause_is_point(own) { return .None }
++    if !own_marked && sites.len() == 1 && pause_only_forwards(f, sites[0]) { return .None }
++    if !own_marked { fail BodyGap { reason: "$own calls $called, which may pause, so its name must start with pausing_" } }
++    let cfg = FrameLayoutConfig {}
++    for d in marked.items_view() { let _ = cfg.clean_return_defs.insert(d) }
++    let dem = cont_demote_regs(m, mut memo, f, sites, cfg)
++    if dem.has_errors {
++        let why = if dem.issues.len() > 0 { pause_issue_name(dem.issues[0].kind) } else { "it was refused" }
++        fail BodyGap { reason: "$own cannot pause: $why" }
++    }
++    match cont_prepare_split(m, mut memo, f, sites, cfg) {
++        .Some(pair) => .Some(pair)
++        .None => fail BodyGap { reason: "$own cannot pause: it may own a value on only some paths, or holds something without a home" }
++    }
++}
+diff --git a/std/pausing.blood b/std/pausing.blood
+new file mode 100644
+index 0000000..4dc230d
+--- /dev/null
++++ b/std/pausing.blood
+@@ -0,0 +1,16 @@
++/// Functions that can stop in the middle and go on later. An experiment: the compiler splits functions
++/// whose name starts with `pausing_`, and only those may call each other or [[std.pausing.pausing_point]].
++namespace std.pausing;
++
++/// Stops here until the run is resumed.
++@inline(never)
++pub fn std.pausing.pausing_point() { std.rt.pause_leaf() }
++
++/// Runs `body(arg)` until it finishes or pauses. Returns its result and 0, or the saved run's address.
++pub fn std.pausing.start(body: fn(u64) -> u64, arg: u64) -> (u64, u64) { std.rt.pause_start_raw(body, arg) }
++
++/// Goes on with a saved run of `body`. Call it once for each address, with the same `body`.
++pub fn std.pausing.resume(body: fn(u64) -> u64, saved: u64) -> (u64, u64) { std.rt.pause_resume_raw(body, saved) }
++
++/// How many bytes a saved run holds.
++pub fn std.pausing.saved_bytes(saved: u64) -> u64 { std.rt.pause_saved_bytes(saved) }
+diff --git a/std/rt/pausing.blood b/std/rt/pausing.blood
+new file mode 100644
+index 0000000..540d7e8
+--- /dev/null
++++ b/std/rt/pausing.blood
+@@ -0,0 +1,76 @@
++/// Runs functions that the compiler split at their calls, so that they can stop and go on later.
++namespace std.rt;
++
++/// Stops the functions that led here, up to [[pause_start_raw]] or [[pause_resume_raw]]. Returns
++/// when the paused run is resumed.
++///
++/// It runs twice for each pause. The first time it asks its callers to save themselves and return. The
++/// second time it is called again by the restored caller, and reports that the run is going on.
++@inline(never)
++@overflow(wrap)
++pub fn pause_leaf() {
++    let base: u64 = rt_tls_addr<RtTls>();
++    if rt_load_u64(base, TLS_CONT_STATE) == CONT_STATE_RESUMING {
++        rt_store_u64(base, TLS_CONT_STATE, CONT_STATE_RUNNING);
++        return
++    }
++    let scratch: u64 = cont_block_alloc(64);
++    let i: u64 = 0;
++    while i < 64 { rt_store_u64(scratch, i, 0u64); i = i + 8 }
++    rt_store_u64(scratch, 56, 1u64);
++    rt_store_u64(base, TLS_CONT_END, scratch);
++    rt_store_u64(base, TLS_CONT_STATE, CONT_STATE_PARKING)
++}
++
++/// After a run returned: the saved run's address, or 0 if it finished.
++@inline(never)
++@overflow(wrap)
++priv fn pause_settle() -> u64 {
++    let base: u64 = rt_tls_addr<RtTls>();
++    if rt_load_u64(base, TLS_CONT_STATE) != CONT_STATE_PARKING { return 0 }
++    let scratch: u64 = rt_load_u64(base, TLS_CONT_END);
++    rt_store_u64(base, TLS_CONT_STATE, CONT_STATE_RUNNING);
++    rt_store_u64(base, TLS_CONT_END, 0u64);
++    scratch
++}
++
++@inline(never)
++@overflow(wrap)
++priv fn pause_enter(saved: u64) {
++    let base: u64 = rt_tls_addr<RtTls>();
++    rt_store_u64(base, TLS_CONT_END, rt_load_u64(saved, 16));
++    rt_store_u64(base, TLS_CONT_STATE, CONT_STATE_RESUMING)
++}
++
++@target(os: "linux", os: "macos")
++priv shareable extern service PauseHookSys {
++    @c_symbol("blood_rt_cont_scratch_reserve") fn reserve() -> std.ffi.CFn<u64>;
++}
++
++/// The address of the function that split code calls to save itself. Asking for it keeps it in the
++/// program, which otherwise leaves out what no Blood code uses.
++priv fn pause_keep_reserve() -> u64 { provide { PauseHookSys } { std.ffi.CFn.raw(PauseHookSys.reserve()) } }
++
++/// Runs `body(arg)` until it finishes or pauses. Returns its result and 0, or the saved run's address.
++@inline(never)
++pub fn pause_start_raw(body: fn(u64) -> u64, arg: u64) -> (u64, u64) {
++    if pause_keep_reserve() == 0 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
++    let out = body(arg);
++    (out, pause_settle())
++}
++
++/// Goes on with a saved run of `body`, on any thread. Returns as [[pause_start_raw]] does.
++@inline(never)
++pub fn pause_resume_raw(body: fn(u64) -> u64, saved: u64) -> (u64, u64) {
++    pause_enter(saved);
++    let out = body(0);
++    let next = pause_settle();
++    let raw: u64 = rt_load_u64(saved, 32);
++    if raw != 0 { rt_free_host(raw) }
++    cont_block_free(saved, 64);
++    (out, next)
++}
++
++/// How many bytes a saved run holds.
++@overflow(wrap)
++pub fn pause_saved_bytes(saved: u64) -> u64 { rt_load_u64(saved, 0) - rt_load_u64(saved, 16) }

@@ -1,0 +1,7 @@
+// expect: it lends a value to a function that may pause
+namespace demo
+
+@inline(never)
+fn pausing_g(xs: [u64]) -> u64 { std.pausing.pausing_point(); xs[0] }
+@inline(never)
+fn pausing_f(n: u64) -> u64 { let v: Vec<u64> = [n, 2]; pausing_g(v) }

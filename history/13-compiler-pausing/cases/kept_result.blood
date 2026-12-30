@@ -1,0 +1,14 @@
+// expect: may hold a stack or per-thread address
+namespace demo
+
+@inline(never)
+fn eat(move s: str) -> u64 { s.len() }
+@inline(never)
+fn pausing_f(n: u64) -> u64 {
+    let s = ""
+    for _ in 0..n { s.push("ab") }
+    let r: u64 = 0
+    if n > 3 { r = eat(move s) }
+    std.pausing.pausing_point()
+    r + n
+}

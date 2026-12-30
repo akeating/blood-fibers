@@ -1,0 +1,7 @@
+// expect: result 11
+namespace demo
+
+@inline(never)
+fn pausing_g(n: u64) -> str { let s = ""; for _ in 0..n { s.push("ab") }; std.pausing.pausing_point(); s.push("!"); s }
+@inline(never)
+fn pausing_f(n: u64) -> u64 { let s = pausing_g(n); std.pausing.pausing_point(); s.len() }

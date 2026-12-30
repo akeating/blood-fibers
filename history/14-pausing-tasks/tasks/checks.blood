@@ -1,0 +1,246 @@
+/// Checks of the scheduler. The compiler's own test runner does not split pausing functions, so these
+/// run in a built program: `./run.sh checks`.
+namespace tasks
+
+fn report(name: str, threads: u64, good: bool) -> u64 needs { std.sys.Stdio } {
+    if !good { std.sys.Stdio.eprintln("FAILED: $name, $threads threads") }
+    if good { 0 } else { 1 }
+}
+
+/// What one receiver got. Two different sets of items with the same three figures are unlikely.
+@derive(Copy) struct Tally { count: u64, sum: u64, squares: u64 }
+
+fn total(c: std.pausing.Channel<Tally>) -> Tally {
+    let t = Tally { count: 0, sum: 0, squares: 0 }
+    while c.try_recv() is Option.Some(x) { t = Tally { count: t.count + x.count, sum: t.sum + x.sum, squares: t.squares + x.squares } }
+    t
+}
+
+fn expected(n: u64) -> Tally {
+    let t = Tally { count: 0, sum: 0, squares: 0 }
+    for i in 0..n { t = Tally { count: t.count + 1, sum: t.sum + i, squares: t.squares + i * i } }
+    t
+}
+
+fn same(a: Tally, b: Tally) -> bool { a.count == b.count && a.sum == b.sum && a.squares == b.squares }
+
+// ---- Every item arrives once ----
+
+const SENDERS: u64 = 40
+const RECEIVERS: u64 = 10
+const EACH: u64 = 500
+
+@derive(Copy) struct Many { items: std.pausing.Port<u64>, done: std.pausing.Port<u64>, tallies: std.pausing.Port<Tally>, impatient: bool }
+
+@inline(never)
+fn pausing_many(move m: Many, i: u64) {
+    if i < SENDERS {
+        for n in 0..EACH {
+            let _ = std.pausing.pausing_send(m.items, i * EACH + n)
+            // Leaves gaps, so that impatient receivers time out while others send.
+            if m.impatient && n % 50 == 0 { std.pausing.pausing_sleep_ms(1) }
+        }
+        let _ = std.pausing.pausing_send(m.done, i)
+    } else if i == SENDERS {
+        for _ in 0..SENDERS { let _ = std.pausing.pausing_recv(m.done) }
+        m.items.close()
+    } else {
+        pausing_gather(m.items, m.tallies, m.impatient)
+    }
+}
+
+@inline(never)
+fn pausing_gather(items: std.pausing.Port<u64>, tallies: std.pausing.Port<Tally>, impatient: bool) {
+    let count: u64 = 0
+    let sum: u64 = 0
+    let squares: u64 = 0
+    loop {
+        if impatient {
+            match std.pausing.pausing_recv_within(items, 1) {
+                .Ok(n) => { count = count + 1; sum = sum + n; squares = squares + n * n }
+                .Err(e) => { if e is std.sync.RecvTimeoutError.Closed { break } }
+            }
+        } else if std.pausing.pausing_recv(items) is Option.Some(n) { count = count + 1; sum = sum + n; squares = squares + n * n }
+        else { break }
+    }
+    let _ = std.pausing.pausing_send(tallies, Tally { count, sum, squares })
+}
+
+fn many(threads: u64, room: u64, impatient: bool) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let (items, done, tallies) = (hub.channel<u64>(room), hub.channel<u64>(1), hub.channel<Tally>(RECEIVERS))
+    let stuck = run(hub, threads, SENDERS + 1 + RECEIVERS, pausing_many, Many { items: items.port(), done: done.port(), tallies: tallies.port(), impatient })
+    let good = stuck == 0 && same(total(tallies), expected(SENDERS * EACH))
+    items.release()
+    done.release()
+    tallies.release()
+    hub.release()
+    report("every item once, room $room, impatient $impatient", threads, good)
+}
+
+// ---- Closing wakes everyone who waits ----
+
+struct Closing { empty: std.pausing.Port<u64>, full: std.pausing.Port<str>, results: std.pausing.Port<u64> }
+
+@inline(never)
+fn pausing_closing(move c: Closing, i: u64) {
+    if i == 0 {
+        std.pausing.pausing_sleep_ms(5)
+        c.empty.close()
+        c.full.close()
+    } else if i % 2 == 0 {
+        let r = std.pausing.pausing_recv(c.empty)
+        let _ = std.pausing.pausing_send(c.results, if r is Option.None { 1 } else { 0 })
+    } else {
+        pausing_send_back(c.full, c.results)
+    }
+}
+
+/// One of these finds room. The others get their text back when the channel closes.
+@inline(never)
+fn pausing_send_back(full: std.pausing.Port<str>, results: std.pausing.Port<u64>) {
+    let back: u64 = match std.pausing.pausing_send(full, "a text that is long enough to be on the heap") { .Ok(_) => 1000, .Err(t) => if t.len() == 44 { 1 } else { 0 } }
+    let _ = std.pausing.pausing_send(results, back)
+}
+
+fn closing(threads: u64) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let (empty, full, results) = (hub.channel<u64>(1), hub.channel<str>(1), hub.channel<u64>(200))
+    let stuck = run(hub, threads, 201, pausing_closing, Closing { empty: empty.port(), full: full.port(), results: results.port() })
+    let sum: u64 = 0
+    while results.try_recv() is Option.Some(n) { sum = sum + n }
+    let good = stuck == 0 && sum == 1000 + 199
+    empty.release()
+    full.release()
+    results.release()
+    hub.release()
+    report("closing wakes all, sum $sum", threads, good)
+}
+
+// ---- Tasks that wait for each other are reported ----
+
+@inline(never)
+fn pausing_forever(move p: std.pausing.Port<u64>, i: u64) { if i > 0 { let _ = std.pausing.pausing_recv(p) } }
+
+fn forever(threads: u64) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let c = hub.channel<u64>(1)
+    let stuck = run(hub, threads, 4, pausing_forever, c.port())
+    c.release()
+    hub.release()
+    report("stuck tasks are reported", threads, stuck == 3)
+}
+
+// ---- A timeout is neither early nor late by much ----
+
+@derive(Copy) struct Late { empty: std.pausing.Port<u64>, took: std.pausing.Port<u64> }
+
+@inline(never)
+fn pausing_late(move l: Late, i: u64) {
+    let from = pausing_now()
+    let r = std.pausing.pausing_recv_within(l.empty, 10 + i % 20)
+    let us = (pausing_now() - from) / 1000
+    let _ = std.pausing.pausing_send(l.took, if r is std.Result.Err(_) && us >= (10 + i % 20) * 1000 { us } else { 1000000000 })
+}
+
+fn late(threads: u64) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let (empty, took) = (hub.channel<u64>(1), hub.channel<u64>(500))
+    let stuck = run(hub, threads, 500, pausing_late, Late { empty: empty.port(), took: took.port() })
+    let (count, longest) = (0u64, 0u64)
+    while took.try_recv() is Option.Some(us) { count = count + 1; if us > longest { longest = us } }
+    empty.release()
+    took.release()
+    hub.release()
+    report("timeouts, $count of 500, longest $longest us", threads, stuck == 0 && count == 500 && longest < 500000)
+}
+
+// ---- A timer that is no longer needed does not end a later sleep ----
+
+@inline(never)
+fn pausing_early(move l: Late, i: u64) {
+    if i == 0 {
+        std.pausing.pausing_sleep_ms(2)
+        for n in 0..50 { let _ = std.pausing.pausing_send(l.empty, n) }
+        return
+    }
+    let _ = std.pausing.pausing_recv_within(l.empty, 10)
+    let from = pausing_now()
+    std.pausing.pausing_sleep_ms(30)
+    let us = (pausing_now() - from) / 1000
+    let _ = std.pausing.pausing_send(l.took, us)
+}
+
+fn early(threads: u64) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let (items, took) = (hub.channel<u64>(50), hub.channel<u64>(50))
+    let stuck = run(hub, threads, 51, pausing_early, Late { empty: items.port(), took: took.port() })
+    let (count, shortest) = (0u64, std.u64.MAX)
+    while took.try_recv() is Option.Some(us) { count = count + 1; if us < shortest { shortest = us } }
+    items.release()
+    took.release()
+    hub.release()
+    report("sleep after a timeout that was not needed, shortest $shortest us", threads, stuck == 0 && count == 50 && shortest >= 30000)
+}
+
+// ---- Owned values and nested calls survive pauses on changing threads ----
+
+struct Owned { name: str, sums: std.pausing.Port<u64> }
+
+/// Pauses at the bottom of `depth` calls, each with a text of its own. That is more than the room in a
+/// saved run, so it also checks the separate block.
+@inline(never)
+fn pausing_deep(depth: u64, move text: str) -> u64 {
+    if depth == 0 { std.pausing.pausing_yield(); return pausing_length(move text) }
+    let below = pausing_deep(depth - 1, pausing_longer(depth))
+    below + pausing_length(move text)
+}
+
+@inline(never)
+fn pausing_longer(n: u64) -> str { "a text of its own at depth $n" }
+
+@inline(never)
+fn pausing_length(move text: str) -> u64 { text.len() }
+
+@inline(never)
+fn pausing_owned(move o: Owned, i: u64) {
+    let Owned { name, sums } = move o
+    let sum: u64 = 0
+    for _ in 0..20 { sum = sum + pausing_deep(i % 50, pausing_longer(1000)) }
+    let all = sum + pausing_length(move name)
+    let _ = std.pausing.pausing_send(sums, all)
+}
+
+fn owned_values(threads: u64) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let sums = hub.channel<u64>(100)
+    // Made at run time, so that it is on the heap and a leak check sees a clone that is not freed.
+    let name = "a name that every task gets a clone of, $threads"
+    let wanted: u64 = 0
+    for i in 0..100u64 {
+        let one = "a text of its own at depth 1000".len()
+        for d in 1..=i % 50 { one = one + "a text of its own at depth $d".len() }
+        wanted = wanted + one * 20 + name.len()
+    }
+    let stuck = run(hub, threads, 100, pausing_owned, Owned { name, sums: sums.port() })
+    let sum: u64 = 0
+    while sums.try_recv() is Option.Some(n) { sum = sum + n }
+    sums.release()
+    hub.release()
+    report("owned values, sum $sum, wanted $wanted", threads, stuck == 0 && sum == wanted)
+}
+
+fn checks() -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let (failed, ran) = (0u64, 0u64)
+    for threads in [1u64, 2, 4, 8] {
+        for room in [1u64, 4, 64] {
+            failed = failed + many(threads, room, false) + many(threads, room, true)
+            ran = ran + 2
+        }
+        failed = failed + closing(threads) + forever(threads) + late(threads) + early(threads) + owned_values(threads)
+        failed = failed + socket_checks(threads)
+        ran = ran + 10
+    }
+    std.sys.Stdio.eprintln("${ran - failed} of $ran checks passed")
+    failed
+}

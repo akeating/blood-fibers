@@ -1,0 +1,14 @@
+/// Lets a scheduler written in C run Blood code on stacks of its own.
+namespace std.fiber;
+
+/// How many `u64` words a scheduler must keep for each fiber.
+pub const std.fiber.STATE_WORDS: u64 = 9
+
+/// The addresses of three C functions, which take the address of a fiber's words:
+/// - `init(state)` fills them for a fiber that has not started;
+/// - `swap(state)` exchanges them with this thread's own. Call it just before switching to the fiber,
+///   and again just after switching back, on the same thread;
+/// - `finish()` frees the arena of a fiber that has ended. Call it between those two swaps.
+///
+/// Without this, fibers on one thread share an arena and overwrite each other's data.
+pub fn std.fiber.hooks() -> (u64, u64, u64) { std.rt.fiber_hooks() }

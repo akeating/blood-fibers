@@ -1,0 +1,140 @@
+/// Layers for Blood's own services. Code that waits through `std.sys.Net`, `std.sys.Poll` or
+/// `std.sys.Clock` pauses its fiber under them, and needs no change. Outside a fiber they block the thread, as std's layers do.
+namespace fibers
+
+/// Waits for sockets. Not supported: `Poller.waker`, which nothing would deliver.
+pub layer FiberPoll: std.sys.Poll needs { Fib } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let ours = Fib.poll_open()
+        if ours == 0 { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EMFILE }, "no poller") }
+        // A `Poller` that std does not manage. Its tag holds the address of ours, or 0 once closed.
+        let p = std.sys.test_poller()
+        std.sys.test_poll_set_tag(mut p, ours)?
+        p
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        check_code(Fib.poll_watch(ours_of(p)?, fd, token.raw, wanted(interest), 0))?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        check_code(Fib.poll_watch(ours_of(p)?, fd, token.raw, wanted(interest), 1))?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { Fib.poll_forget(ours_of(p)?, fd) }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        let ours = ours_of(p)?
+        let deadline = match timeout_ns { .None => NEVER, .Some(ns) => if ns == 0 { 1u64 } else { Fib.deadline_ns(ns) } }
+        let found: [u64; 128] = [0; 128]
+        let n = try { Fib.poll_wait(ours, mut found, deadline)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+        for i in 0..n.to_u64() {
+            let flags = found[2 * i + 1]
+            out.push(std.sys.PollEvent {
+                token: std.sys.Token { raw: found[2 * i] }, readable: flags & 1 != 0, writable: flags & 2 != 0,
+                hangup: flags & 4 != 0, error: flags & 8 != 0,
+            })
+        }
+        n.to_u64()
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        if (std.sys.test_poll_tag(p) ?? 0) > 0 { Fib.poll_close(ours_of(p)?); std.sys.test_poll_set_tag(mut p, 0)? }
+    }
+}
+
+fn ours_of(p: std.sys.Poller) -> u64 fails { std.sys.IoError } {
+    let tag = std.sys.test_poll_tag(p) ?? 0
+    if tag == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "closed poller") }
+    tag
+}
+
+fn wanted(i: std.sys.Interest) -> u32 {
+    (if i.contains(.Readable) { 1u32 } else { 0 }) + (if i.contains(.Writable) { 2u32 } else { 0 }) + (if i.contains(.Edge) { 4u32 } else { 0 })
+}
+
+fn check_code(code: i32) fails { std.sys.IoError } { if code != 0 { fail std.sys.io_of(code, "") } }
+
+/// Sleeps by pausing the fiber. The rest of the clock is the one it wraps.
+pub layer FiberClock: std.sys.Clock needs { std.sys.Clock, Fib } {
+    fn sleep(d: std.time.Duration) { if d.ns > 0 { Fib.sleep_ns(d.ns.to_u64()) } }
+    ..
+}
+
+/// Pauses the fiber where a socket in blocking mode would block the thread. The network is the one it
+/// wraps, which must use real sockets. If two threads read from one blocking socket at the same time,
+/// one of them can still block.
+pub layer FiberNet: std.sys.Net needs { std.sys.Net, Fib } {
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let turn = take_turn(listener)?
+        defer if turn { Fib.accept_done() }
+        std.sys.Net.accept(listener)?
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let turn = take_turn(listener)?
+        defer if turn { Fib.accept_done() }
+        std.sys.Net.accept_nonblocking(listener)?
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        if Fib.in_fiber() == 0 { return std.sys.Net.connect(addr, timeout)? }
+        let deadline = match timeout { .None => NEVER, .Some(t) => Fib.deadline_ns(t.sec.to_u64() * 1000000000 + t.nsec.to_u64()) }
+        let (fd, started) = match move std.sys.Net.connect_start(addr)? { .Connected { fd } => (move fd, false), .InProgress { fd } => (move fd, true) }
+        try {
+            if started { until_ready(fd, 1, deadline)?; std.sys.Net.connect_finish(fd)? }
+            std.sys.Net.set_nonblocking(fd, false)?
+        } catch { std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.IoError { kind, path: addr.text() }
+        } }
+        fd
+    }
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if !may_pause(fd) { return std.sys.Net.connect_fd(fd, addr)? }
+        std.sys.Net.set_nonblocking(fd, true)?
+        defer { std.sys.Net.set_nonblocking(fd, false) ?? () }
+        let started = try { std.sys.Net.connect_fd(fd, addr)?; false } catch { std.sys.IoError { kind, path } => {
+            let waits = match kind { .Other { code } => code == std.os.EINPROGRESS, _ => false }
+            if !waits { fail std.sys.IoError { kind, path } }
+            true
+        } }
+        if started { until_ready(fd, 1, NEVER)?; std.sys.Net.connect_finish(fd)? }
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if may_pause(fd) { let _ = send_some(fd, bytes, [], 1)? } else { std.sys.Net.send(fd, bytes)? }
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from < tx.len() && may_pause(fd) { send_some(fd, tx.view_of()[from..], [], 0)? } else { std.sys.Net.send_from(fd, tx, from)? }
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if may_pause(fd) { send_some(fd, a, b, 0)? } else { std.sys.Net.send_vectored2(fd, a, b)? }
+    }
+    /// None makes the caller read the file and use `send_from`, which can pause.
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        if may_pause(fd) { .None } else { std.sys.Net.try_sendfile_os(fd, file, offset, len)? }
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes > 0 && may_pause(fd) { until_ready(fd, 0, NEVER)? }
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if may_pause(fd) { until_ready(fd, 1, NEVER)? }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        if may_pause(fd) { until_ready(fd, 0, NEVER)? }
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    ..
+}
+
+fn may_pause(fd: std.os.Fd) -> bool needs { Fib } { Fib.may_pause(fd.borrow().raw_fd()) != 0 }
+
+/// Waits for a connection and keeps it for this thread, if `listener` is in blocking mode.
+fn take_turn(listener: std.os.Fd) -> bool needs { Fib } fails { std.sys.IoError } {
+    if !may_pause(listener) { return false }
+    try { let _ = Fib.accept_turn(listener.borrow().raw_fd())?; true } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}
+
+fn until_ready(fd: std.os.Fd, to_write: u32, deadline: u64) needs { Fib } fails { std.sys.IoError } {
+    try { let _ = Fib.until_ready(fd.borrow().raw_fd(), to_write, deadline)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}
+
+fn send_some(fd: std.os.Fd, a: [u8], b: [u8], all: u32) -> u64 needs { Fib } fails { std.sys.IoError } {
+    try { Fib.send(fd.borrow().raw_fd(), a, b, all)?.to_u64() } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}

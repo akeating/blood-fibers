@@ -1,0 +1,286 @@
+/// Tasks that pause while they wait. `./run.sh MODE` runs one of: messages, owned, sleep, calculate,
+/// scale, checks, serve. For the last: `python3 ../4-sockets/client.py ./rel serve`.
+namespace tasks
+
+/// Its name starts with `pausing_` because its result is passed to a function that pauses.
+@inline(never)
+fn pausing_now() -> u64 { std.perf.now_ns() }
+
+fn ms(from: u64) -> u64 { (std.perf.now_ns() - from) / 1000000 }
+
+/// Runs the tasks, and returns how many were left waiting for each other: 0 if all ended.
+fn run<C: std.Clone + std.Portable + std.Shareable>(hub: std.pausing.Hub, threads: u64, count: u64, body: fn(move C, u64) -> (), shared: C) -> u64 needs { std.tasks.Tasks } {
+    try { hub.run(threads, count, body, shared)?; 0u64 } catch { std.pausing.Stuck { waiting } => waiting }
+}
+
+// ---- messages: two tasks send a number back and forth ----
+
+@derive(Copy) struct Two { there: std.pausing.Port<u64>, back: std.pausing.Port<u64>, sum: std.pausing.Port<u64>, turns: u64 }
+
+@inline(never)
+fn pausing_pair(move t: Two, i: u64) {
+    if i == 0 {
+        let sum: u64 = 0
+        for n in 0..t.turns {
+            let _ = std.pausing.pausing_send(t.there, n)
+            if std.pausing.pausing_recv(t.back) is Option.Some(got) { sum = sum + got }
+        }
+        t.there.close()
+        let _ = std.pausing.pausing_send(t.sum, sum)
+    } else {
+        while std.pausing.pausing_recv(t.there) is Option.Some(n) { let _ = std.pausing.pausing_send(t.back, n + 1) }
+    }
+}
+
+fn messages(threads: u64, turns: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let (there, back, sum) = (hub.channel<u64>(1), hub.channel<u64>(1), hub.channel<u64>(1))
+    let from = std.perf.now_ns()
+    let stuck = run(hub, threads, 2, pausing_pair, Two { there: there.port(), back: back.port(), sum: sum.port(), turns })
+    let each = (std.perf.now_ns() - from) / turns
+    let good = stuck == 0 && (sum.try_recv() ?? 0) == turns * (turns + 1) / 2
+    std.sys.Stdio.eprintln("$threads threads: $each ns for each message there and back, correct: $good")
+    there.release()
+    back.release()
+    sum.release()
+    hub.release()
+}
+
+// ---- owned: a buffer goes back and forth ----
+
+struct Buffers { there: std.pausing.Port<Vec<u8>>, back: std.pausing.Port<Vec<u8>>, moved: std.pausing.Port<u64>, size: u64, turns: u64 }
+
+@inline(never)
+fn pausing_buffer(size: u64) -> Vec<u8> { Vec.filled(size, 0u8) }
+
+/// Changes the first and the last byte in place. It takes the buffer and gives it back, because a value
+/// that was lent to an ordinary function can't be kept across a pause either.
+@inline(never)
+fn pausing_count_up(move v: Vec<u8>) -> Vec<u8> {
+    let last = v.len() - 1
+    v[0] = v[0] + 1
+    v[last] = v[last] + 1
+    v
+}
+
+@inline(never)
+fn pausing_text(move got: Option<Vec<u8>>) -> Vec<u8> { got ?? Vec.new() }
+
+@inline(never)
+fn pausing_ends(move v: Vec<u8>) -> u64 { v[0].to_u64() + v[v.len() - 1].to_u64() }
+
+@inline(never)
+fn pausing_edit(there: std.pausing.Port<Vec<u8>>, back: std.pausing.Port<Vec<u8>>) {
+    while std.pausing.pausing_recv(there) is Option.Some(text) {
+        let changed = pausing_count_up(move text)
+        let _ = std.pausing.pausing_send(back, move changed)
+    }
+}
+
+@inline(never)
+fn pausing_buffers(move b: Buffers, i: u64) {
+    if i > 0 { pausing_edit(b.there, b.back); return }
+    let text = pausing_buffer(b.size)
+    for _ in 0..b.turns {
+        let _ = std.pausing.pausing_send(b.there, move text)
+        text = pausing_text(std.pausing.pausing_recv(b.back))
+    }
+    b.there.close()
+    let ends = pausing_ends(move text)
+    let _ = std.pausing.pausing_send(b.moved, ends)
+}
+
+fn owned(size: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let turns: u64 = 100
+    let hub = std.pausing.Hub.new()
+    let (there, back, moved) = (hub.channel<Vec<u8>>(1), hub.channel<Vec<u8>>(1), hub.channel<u64>(1))
+    let from = std.perf.now_ns()
+    let stuck = run(hub, 2, 2, pausing_buffers, Buffers { there: there.port(), back: back.port(), moved: moved.port(), size, turns })
+    let took = (std.perf.now_ns() - from) / 1000
+    let good = stuck == 0 && (moved.try_recv() ?? 0) == turns * 2
+    std.sys.Stdio.eprintln("$size bytes, $turns times there and back: $took us, correct: $good")
+    there.release()
+    back.release()
+    moved.release()
+    hub.release()
+}
+
+// ---- sleep ----
+
+@inline(never)
+fn pausing_sleeper(move done: std.pausing.Port<u64>, i: u64) {
+    std.pausing.pausing_sleep_ms(100)
+    let _ = std.pausing.pausing_send(done, i)
+}
+
+fn sleepers(count: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let done = hub.channel<u64>(count)
+    let from = std.perf.now_ns()
+    let stuck = run(hub, 1, count, pausing_sleeper, done.port())
+    let took = ms(from)
+    let sum: u64 = 0
+    while done.try_recv() is Option.Some(i) { sum = sum + i }
+    let good = stuck == 0 && sum == count * (count - 1) / 2
+    std.sys.Stdio.eprintln("$count tasks that sleep 100 ms, on 1 thread: $took ms, correct: $good")
+    done.release()
+    hub.release()
+}
+
+// ---- calculate: a short task beside long ones ----
+
+/// Its name starts with `pausing_` because its result is kept across a pause.
+@inline(never)
+fn pausing_sines(from: f64) -> f64 {
+    let x = from
+    for i in 0..4096 { x = std.f64.sin(x + i.to_f64()) }
+    x
+}
+
+@derive(Copy) struct Work { blocks: u64, polite: bool, start: u64, ended: std.pausing.Port<u64> }
+
+@inline(never)
+fn pausing_calculate(move w: Work, i: u64) {
+    // The last task is short.
+    if i < 4 {
+        let x: f64 = 1.0
+        for _ in 0..w.blocks {
+            x = pausing_sines(x)
+            if w.polite { std.pausing.pausing_yield() }
+        }
+        assert x < 2.0
+    } else {
+        let _ = std.pausing.pausing_send(w.ended, (pausing_now() - w.start) / 1000)
+    }
+}
+
+fn calculate(polite: bool) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let ended = hub.channel<u64>(1)
+    let start = std.perf.now_ns()
+    let _ = run(hub, 1, 5, pausing_calculate, Work { blocks: 10000, polite, start, ended: ended.port() })
+    std.sys.Stdio.eprintln("yields: $polite, short task ended after ${ended.try_recv() ?? 0} us, all after ${ms(start)} ms")
+    ended.release()
+    hub.release()
+}
+
+// ---- scale: 48 equal calculations ----
+
+@inline(never)
+fn pausing_equal(move blocks: u64, _i: u64) {
+    let x: f64 = 1.0
+    for _ in 0..blocks {
+        x = pausing_sines(x)
+        std.pausing.pausing_yield()
+    }
+    assert x < 2.0
+}
+
+fn scale(threads: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let from = std.perf.now_ns()
+    let _ = run(hub, threads, 48, pausing_equal, 1000u64)
+    std.sys.Stdio.eprintln("$threads threads: ${ms(from)} ms")
+    hub.release()
+}
+
+// ---- serve: one task for each connection, and one that changes the text ----
+
+const CLIENTS: u64 = 2000
+
+/// A value passed to a function that may pause must fit in registers, which is 24 bytes. So a page is sent
+/// in a `Box`.
+struct Page { text: Vec<u8>, used: u64, reply: std.pausing.Port<Vec<u8>> }
+
+struct Desk { net: std.pausing.Net, entry: std.pausing.Entry, inbox: std.pausing.Port<std.Box<Page>>, left: std.pausing.Port<u64> }
+
+/// Takes a page out of its box, and changes the text to upper case in place.
+@inline(never)
+fn pausing_upper(move from: std.Box<Page>) -> Page {
+    let p = from.take()
+    for i in 0..p.used { if p.text[i] >= 97 && p.text[i] <= 122 { p.text[i] = p.text[i] - 32 } }
+    p
+}
+
+@inline(never)
+fn pausing_upper_case(inbox: std.pausing.Port<std.Box<Page>>) {
+    while std.pausing.pausing_recv(inbox) is Option.Some(page) { pausing_answer(move page) }
+}
+
+@inline(never)
+fn pausing_answer(move page: std.Box<Page>) {
+    let Page { text, used: _, reply } = pausing_upper(move page)
+    let _ = std.pausing.pausing_send(reply, move text)
+}
+
+@inline(never)
+fn pausing_page(move text: Vec<u8>, used: u64, reply: std.pausing.Port<Vec<u8>>) -> std.Box<Page> { std.Box.new(Page { text, used, reply: reply.clone() }) }
+
+/// Gives the buffer to the worker, and waits until it comes back.
+@inline(never)
+fn pausing_ask(inbox: std.pausing.Port<std.Box<Page>>, move text: Vec<u8>, used: u64, replies: std.pausing.Port<Vec<u8>>) -> Vec<u8> {
+    let _ = std.pausing.pausing_send(inbox, pausing_page(move text, used, replies))
+    pausing_text(std.pausing.pausing_recv(replies))
+}
+
+/// Serves one connection. The buffer goes to the worker and comes back.
+@inline(never)
+fn pausing_shout(c: std.pausing.Conn, inbox: std.pausing.Port<std.Box<Page>>, replies: std.pausing.Port<Vec<u8>>) {
+    let buffer = pausing_buffer(1024)
+    loop {
+        let std.pausing.Chunk { bytes: got, used, error } = std.pausing.pausing_read(c, move buffer, 0)
+        if used == 0 || error != 0 { break }
+        let text = pausing_ask(inbox, move got, used, replies)
+        let std.pausing.Chunk { bytes: back, used: _, error: failed } = std.pausing.pausing_write(c, move text, used, 0)
+        buffer = back
+        if failed != 0 { break }
+    }
+    c.close()
+}
+
+@inline(never)
+fn pausing_desk(move d: Desk, i: u64) {
+    if i == 0 { pausing_upper_case(d.inbox); return }
+    if i == 1 {
+        // Closes the inbox when every connection has ended.
+        for _ in 0..CLIENTS { let _ = std.pausing.pausing_recv(d.left) }
+        d.inbox.close()
+        return
+    }
+    if std.pausing.pausing_accept(d.entry) is Option.Some(c) {
+        let replies = std.pausing.pausing_channel<Vec<u8>>(d.net, 1)
+        pausing_shout(c, d.inbox, replies)
+        replies.release()
+    }
+    let _ = std.pausing.pausing_send(d.left, i)
+}
+
+fn serve(threads: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let hub = std.pausing.Hub.new()
+    let (inbox, left) = (hub.channel<std.Box<Page>>(64), hub.channel<u64>(64))
+    try {
+        let l = hub.listen(0)?
+        defer std.pausing.Listener.release(move l)
+        std.sys.Stdio.write_out("${l.port()?}\n")?
+        let stuck = run(hub, threads, CLIENTS + 2, pausing_desk, Desk { net: hub.net(), entry: l.entry(), inbox: inbox.port(), left: left.port() })
+        std.sys.Stdio.write_out("server: stuck $stuck, last accept error ${l.last_error()}\n")?
+    } catch { std.os.Errno { code } => std.sys.Stdio.eprintln("error $code"), std.sys.IoError { .. } => {} }
+    inbox.release()
+    left.release()
+    hub.release()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let mode = std.sys.Env.arg(0) ?? "checks"
+    let failed: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        if mode == "messages" { for t in [1u64, 2] { messages(t, 200000) } }
+        else if mode == "owned" { for size in [1000u64, 1000000, 256000000] { owned(size) } }
+        else if mode == "sleep" { for n in [10000u64, 100000] { sleepers(n) } }
+        else if mode == "calculate" { calculate(false); calculate(true) }
+        else if mode == "scale" { for t in [1u64, 2, 4, 8] { scale(t) } }
+        else if mode == "serve" { serve(if (std.sys.Env.arg(1) ?? "1") == "4" { 4 } else { 1 }) }
+        else { failed = checks() }
+    }
+    if failed == 0 { 0 } else { 1 }
+}

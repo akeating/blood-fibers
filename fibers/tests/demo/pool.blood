@@ -1,0 +1,79 @@
+/// Pools of workers that wait for jobs on one channel.
+namespace demo
+
+/// `workers` tasks take `jobs` small jobs from a channel. Returns the sum of what they got. With `limit_ns`, a worker
+/// waits only that long and then tries again.
+fn small_jobs(workers: u64, jobs: u64, limit_ns: u64) -> u64 needs { std.tasks.Tasks } {
+    let ch: std.sync.Channel<u64> = std.sync.Channel.new(64)
+    let sum = 0u64
+    scope {
+        let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+        for _ in 0..workers { all.push(fork { take_jobs(ch, limit_ns) }) }
+        for n in 1..=jobs { let _ = ch.send(n) }
+        std.sync.Channel.close(ch)
+        for t in move all { sum = sum + std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move ch)
+    sum
+}
+
+fn take_jobs(ch: std.sync.Channel<u64>, limit_ns: u64) -> u64 {
+    let sum = 0u64
+    loop {
+        if limit_ns == 0 { sum = sum + (try { ch.recv()? } catch { _ => return sum }) }
+        else {
+            match ch.recv_timeout(limit_ns) {
+                .Ok(n) => sum = sum + n,
+                .Err(.Closed) => return sum,
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+/// Calculates for some milliseconds without a loop, so it gets no checks and never gives way.
+fn hold(n: u64) -> u64 { if n == 0 { 0 } else { slow_fib(27).black_box() + hold(n - 1).black_box() } }
+fn slow_fib(n: u64) -> u64 { if n < 2 { n } else { slow_fib(n - 1) + slow_fib(n - 2) } }
+
+/// The system thread that runs the caller.
+shareable extern service ThreadId { fn pthread_self() -> u64 = "pthread_self"; }
+
+/// Sends `jobs` jobs at once to `workers` workers that wait, in each of `rounds` rounds. Each job holds its thread for
+/// some milliseconds. Returns on how many different threads the jobs of a round ran, added up over the rounds.
+/// Before the first round, `busy` jobs that last about 60 times as long are sent.
+fn spread(workers: u64, jobs: u64, rounds: u64, busy: u64) -> u64 needs { std.tasks.Tasks, ThreadId } {
+    let ch: std.sync.Channel<u64> = std.sync.Channel.new(64)
+    let done: std.sync.Channel<u64> = std.sync.Channel.new(64)
+    let sum = 0u64
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers {
+            all.push(fork {
+                loop {
+                    let n = try { ch.recv()? } catch { _ => break }
+                    let _ = hold(n).black_box()
+                    let _ = done.send(ThreadId.pthread_self())
+                }
+            })
+        }
+        pause_ms(5)
+        for _ in 0..busy { let _ = ch.send(1800) }
+        for _ in 0..rounds {
+            pause_ms(5)
+            for _ in 0..jobs { let _ = ch.send(30) }
+            let seen: Vec<u64> = []
+            for _ in 0..jobs {
+                let id = try { done.recv()? } catch { _ => 0 }
+                if !seen.contains(id) { seen.push(id) }
+            }
+            sum = sum + seen.len()
+        }
+        std.sync.Channel.close(ch)
+        for t in move all { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move ch)
+    std.sync.Channel.release(move done)
+    sum
+}
+
+fn pause_ms(ms: i64) needs { std.tasks.Tasks } { try { std.tasks.sleep(std.time.millis(ms))? } catch { _ => () } }

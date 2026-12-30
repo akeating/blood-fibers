@@ -1,0 +1,5 @@
+Package {
+    name: "demo"
+    entry: "demo.main"
+    ffi: Ffi { symbols: ["pthread_self", "demo_exported_sum", "demo_exported_trap", "demo_exported_task_trap"] }
+}

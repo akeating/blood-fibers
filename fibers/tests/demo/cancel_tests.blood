@@ -1,0 +1,133 @@
+/// A socket wait in a scope lasts until the socket is ready, its time is up or the scope is cancelled. Nothing looks
+/// again in between, so a wake that got lost would hang these tests.
+namespace demo
+
+/// Two ends of one connection.
+fn two_ends(l: std.os.Fd) -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+    let b: Option<std.os.Fd> = try { std.sys.Net.accept(l)? }
+    match move b {
+        .Some(b) => (move a, move b),
+        .None => { std.sys.Net.close_quiet(move a); fail std.sys.IoError { kind: .NotFound, path: "" } },
+    }
+}
+
+/// Waits for data on a socket that stays silent and returns how long after `cancelled` it ended.
+fn silent_wait(s: std.os.Fd, cancelled: std.sync.Atomic<u64>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let ended = try { std.sys.Net.recv_upto(s, mut got, 64)? > 0 } catch { _ => true }
+    if ended && got.len() == 0 { std.sys.Clock.now() - cancelled.load(.SeqCst) } else { std.u64.MAX }
+}
+
+/// Cancels a socket wait after `ms` and returns how long it took to end.
+fn cancel_delay(ms: i64) -> u64 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let l = listener()?
+    defer std.sys.Net.close_quiet(move l)
+    let (a, b) = two_ends(l)?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    let at = std.sync.Atomic.new<u64>(0)
+    scope {
+        let me = std.tasks.scope_token()
+        let w = fork { silent_wait(a, at) }
+        std.sys.Clock.sleep(std.time.millis(ms))
+        at.store(std.sys.Clock.now(), .SeqCst)
+        me.cancel()
+        std.tasks.Task.join_ok(move w)
+    }
+}
+
+test "a cancel ends a long socket wait at once" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let prompt = std.sync.Atomic.new<u64>(0)
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..8i64 {
+                all.push(fork {
+                    let delay = try { cancel_delay(900 + i * 37)? } catch { _ => std.u64.MAX }
+                    if delay < 15000000 { let _ = prompt.fetch_add(1, .SeqCst) }
+                })
+            }
+            join_each(move all)
+        }
+        // With slices, a wait this long noticed a cancel after up to 140 ms.
+        assert prompt.load(.SeqCst) >= 7
+    } }
+}
+
+/// Reads once and adds the number of bytes to `seen`. False at the end of the data.
+fn read_some(s: std.os.Fd, seen: std.sync.Atomic<u64>) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(s, mut got, 64)?
+    let _ = seen.fetch_add(n, .SeqCst)
+    n > 0
+}
+
+/// Lets a byte and a time limit race `rounds` times. Whatever the limit cut off must still come afterwards.
+fn race_data(l: std.os.Fd, rounds: u64, seed: u64) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let (a, b) = two_ends(l)?
+    defer std.sys.Net.close_quiet(move a)
+    defer std.sys.Net.close_quiet(move b)
+    let seen = std.sync.Atomic.new<u64>(0)
+    let x = seed
+    for n in 0..rounds {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let wait = x % 1500 * 1000
+        let limit = x / 1500 % 1500 * 1000
+        scope {
+            let w = fork {
+                let _ = try { std.tasks.sleep(std.time.nanos(wait))? }
+                try { std.sys.Net.send(b, std.bytes.of_str("x"))? } catch { _ => () }
+            }
+            try { with_timeout(std.time.nanos(limit)) { let _ = read_some(a, seen)? } } catch { _ => () }
+            std.tasks.Task.join_ok(move w)
+        }
+        while seen.load(.SeqCst) < n + 1 { if !read_some(a, seen)? { return false } }
+    }
+    seen.load(.SeqCst) == rounds
+}
+
+test "data and a cancel that come together lose nothing" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let right = std.sync.Atomic.new<u64>(0)
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0u64..24 { all.push(fork { if try { race_data(l, 150, i * 7919 + 1)? } catch { _ => false } { let _ = right.fetch_add(1, .SeqCst) } }) }
+            join_each(move all)
+        }
+        assert right.load(.SeqCst) == 24
+    } }
+}
+
+test "tasks that wait for the same socket all end with a cancel" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let (a, b) = two_ends(l)?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        for round in 0..20i64 {
+            let at = std.sync.Atomic.new<u64>(0)
+            scope {
+                let me = std.tasks.scope_token()
+                let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+                for _ in 0..50 { all.push(fork { silent_wait(a, at) }) }
+                let _ = try { std.tasks.sleep(std.time.millis(round * 2))? }
+                at.store(std.sys.Clock.now(), .SeqCst)
+                me.cancel()
+                for t in move all { let _ = std.tasks.Task.join_ok(move t) }
+            }
+        }
+        assert exchange_ends(a, b)?
+    } }
+}
+
+/// The connection still works after all those waits.
+fn exchange_ends(a: std.os.Fd, b: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(b, std.bytes.of_str("still here"))?
+    let got = std.bytes.Bytes.new()
+    while got.len() < 10 { if std.sys.Net.recv_upto(a, mut got, 64)? == 0 { return false } }
+    got.view_of() == std.bytes.of_str("still here")
+}

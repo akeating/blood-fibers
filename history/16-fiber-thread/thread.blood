@@ -1,0 +1,348 @@
+/// The scheduler: one thread that runs many fibers. It is written in Blood, and the system library switches
+/// the stacks.
+///
+/// Each fiber has a block of BLOCK bytes, aligned to BLOCK: a guard page, then its stack, then its record at
+/// the end. A fiber finds its record from the address of any variable on its stack, so this needs no global
+/// or per-thread variable. A record is a row of 8-byte words, followed by the fiber's saved registers.
+namespace fibers
+
+priv const BLOCK: u64 = 262144
+priv const PAGE: u64 = 16384
+priv const RECORD: u64 = 2048
+
+// Words of a fiber's record.
+priv const DONE: u64 = 0
+priv const INDEX: u64 = 1
+priv const THREAD: u64 = 2
+/// The queue that the fiber is in, or 0, and its neighbours there.
+priv const QUEUE: u64 = 3
+priv const NEXT: u64 = 4
+priv const BEFORE: u64 = 5
+/// The fiber's place among the timers, or 0 if it has none, and the time it is set for.
+priv const SLOT: u64 = 6
+priv const WAKE_AT: u64 = 7
+priv const EXPIRED: u64 = 8
+priv const NEW: u64 = 9
+/// The record's own address. It shows that this is a record.
+priv const SELF: u64 = 10
+
+// Words of the thread's record. A queue is two words: its first and last fiber.
+priv const BODY: u64 = 0
+priv const BODY_CTX: u64 = 1
+priv const READY: u64 = 2
+priv const TIMED: u64 = 4
+/// Two words for `nanosleep`: seconds and nanoseconds.
+priv const PAUSE: u64 = 5
+
+/// Bytes from the start of a record to a new fiber's `ucontext_t` (880 bytes on arm64 macOS), to the
+/// `jmp_buf` of a paused one (192 bytes), and from the thread's record to its timers.
+priv const CONTEXT: u64 = 128
+priv const REGISTERS: u64 = 1024
+priv const TIMERS: u64 = 2048
+
+pub shareable extern service Sys {
+    priv fn getcontext(ctx: u64) -> i32 = "getcontext";
+    priv fn makecontext(ctx: u64, entry: std.ffi.CFn<fn() -> ()>, args: i32) = "makecontext";
+    priv fn setcontext(to: u64) -> i32 = "setcontext";
+    priv fn save(registers: u64) -> i32 = "_setjmp";
+    priv fn restore(registers: u64, result: i32) = "_longjmp";
+    priv fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
+    priv fn munmap(at: u64, bytes: u64) -> i32 = "munmap";
+    priv fn mprotect(at: u64, bytes: u64, prot: i32) -> i32 = "mprotect";
+    priv fn calloc(count: u64, bytes: u64) -> u64 = "calloc";
+    priv fn free(at: u64) = "free";
+    priv fn write(fd: i32, text: [u8]) -> i64 = "write";
+    priv fn abort() = "abort";
+    priv fn clock(id: u32) -> u64 = "clock_gettime_nsec_np";
+    priv fn nanosleep(time: u64, left: u64) -> i32 = "nanosleep";
+    /// With 0 bytes this copies nothing. It returns the address of `x`.
+    priv fn address(mut x: u64, from: u64, bytes: u64) -> u64 = "memmove";
+    @c_symbol("fiber_act") priv fn act_address() -> std.ffi.CFn<fn(u32, u64, u64) -> u64>;
+    @c_symbol("fiber_entry") priv fn entry_address() -> std.ffi.CFn<fn() -> ()>;
+    @c_symbol("fiber_switch") priv fn switch_address() -> std.ffi.CFn<fn(u64, u64, u32) -> ()>;
+    @c_symbol("fiber_loop") priv fn loop_address() -> std.ffi.CFn<fn(u32, u64, u64) -> ()>;
+}
+
+/// Calls through an address.
+pub shareable extern service Call {
+    /// Calls `thread_loop`. Passing `body` through a C call turns it into an address and a context.
+    @indirect priv fn start(at: u64, n: u32, body: (u32) -> (), ctx: std.ffi.Ctx);
+    @indirect priv fn act(at: u64, what: u32, a: u64, b: u64) -> u64;
+    @indirect priv fn switch(at: u64, from: u64, to: u64, is_new: u32);
+    @indirect priv fn body(at: u64, index: u32, ctx: u64);
+}
+
+pub shareable service Fib {
+    /// Runs `body(0)` to `body(n - 1)` on fibers. Use `run`, which also checks what `body` captures.
+    fn start(n: u32, body: u32 -> ())
+    /// Lets the other fibers run.
+    fn yield_now()
+    fn sleep_ms(ms: u64)
+    /// The time `ms` milliseconds from now, for `wait`.
+    fn deadline(ms: u64) -> u64
+    /// Two keys, `key` and `key + 1`. Fibers wait for a key until another wakes it.
+    fn new_keys() -> u64
+    /// Counts one more user of a pair of keys. They exist until `end_keys` was called for every user.
+    fn share_keys(key: u64)
+    fn end_keys(key: u64)
+    /// Pauses until `wake` picks this fiber, or until `deadline` unless that is 0. Returns 0 if the deadline
+    /// came first. The caller should then try once more, because what it wanted can arrive before it runs.
+    fn wait(key: u64, deadline: u64) -> u32
+    /// Wakes up to `most` fibers that wait for `key`, the longest waiting first.
+    fn wake(key: u64, most: u32)
+}
+
+// What `fiber_act` does. Layers that several threads may use cannot hold `std.Unsafe`, but a function that is
+// called through its address can open it itself. So the layer passes every operation to that one function.
+priv const YIELD: u32 = 0
+priv const SLEEP: u32 = 1
+priv const NEW_KEYS: u32 = 2
+priv const SHARE_KEYS: u32 = 3
+priv const END_KEYS: u32 = 4
+priv const WAIT: u32 = 5
+priv const WAKE: u32 = 6
+
+/// Needs an outer `provide { std.Unsafe }` and then `provide { Sys, Call }`.
+pub layer FiberThread: Fib needs { Sys, Call } {
+    fn start(n: u32, body: u32 -> ()) { Call.start(Sys.loop_address().raw(), n, { i => body(i) }, std.ffi.Ctx.null()) }
+    fn yield_now() { let _ = act(YIELD, 0, 0) }
+    fn sleep_ms(ms: u64) { let _ = act(SLEEP, after(ms), 0) }
+    fn deadline(ms: u64) -> u64 { after(ms) }
+    fn new_keys() -> u64 { act(NEW_KEYS, 0, 0) }
+    fn share_keys(key: u64) { let _ = act(SHARE_KEYS, key, 0) }
+    fn end_keys(key: u64) { let _ = act(END_KEYS, key, 0) }
+    fn wait(key: u64, deadline: u64) -> u32 { act(WAIT, key, deadline).to_u32() }
+    fn wake(key: u64, most: u32) { let _ = act(WAKE, key, most.to_u64()) }
+}
+
+priv fn act(what: u32, a: u64, b: u64) -> u64 needs { Sys, Call } { Call.act(Sys.act_address().raw(), what, a, b) }
+
+// A key is the address of its queue, divided by the size of a queue. The count of users follows the two queues.
+@c_fn("fiber_act")
+pub fn act_here(what: u32, a: u64, b: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        if what == YIELD {
+            let f = me()
+            push(get(f, THREAD) + READY * 8, f)
+            pause(f)
+        } else if what == SLEEP {
+            let f = me()
+            set_timer(f, a)
+            pause(f)
+        } else if what == NEW_KEYS {
+            let at = Sys.calloc(5, 8)
+            if at == 0 { stop("no memory for a key") }
+            put(at, 4, 1)
+            return at / 16
+        } else if what == SHARE_KEYS {
+            put(a * 16, 4, get(a * 16, 4) + 1)
+        } else if what == END_KEYS {
+            let users = get(a * 16, 4) - 1
+            if users == 0 { Sys.free(a * 16) } else { put(a * 16, 4, users) }
+        } else if what == WAIT {
+            let f = me()
+            put(f, EXPIRED, 0)
+            push(a * 16, f)
+            if b != 0 { set_timer(f, b) }
+            pause(f)
+            return 1 - get(f, EXPIRED)
+        } else {
+            for _ in 0..b {
+                let f = get(a * 16, 0)
+                if f == 0 { break }
+                remove(f)
+                clear_timer(f)
+                push(get(f, THREAD) + READY * 8, f)
+            }
+        }
+        0
+    } }
+}
+
+priv fn get(record: u64, word: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(record).read_at(word) }
+priv fn put(record: u64, word: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(record).write_at(word, value) }
+
+priv fn stop(why: str) needs { Sys } {
+    let _ = Sys.write(2, std.bytes.of_str("fibers: $why\n"))
+    Sys.abort()
+}
+
+/// The time in nanoseconds. 8 is CLOCK_UPTIME_RAW.
+priv fn now() -> u64 needs { Sys } { Sys.clock(8) }
+priv fn after(ms: u64) -> u64 needs { Sys } { now().saturating_add(ms.saturating_mul(1000000)) }
+
+/// The record of the fiber that is running.
+priv fn me() -> u64 needs { Sys, std.Unsafe } {
+    let here = 0u64
+    let at = Sys.address(mut here, 1, 0)
+    let f = at - at % BLOCK + BLOCK - RECORD
+    if get(f, SELF) != f { stop("only code inside fibers.run can pause") }
+    f
+}
+
+// Queues.
+priv fn push(queue: u64, f: u64) needs { std.Unsafe } {
+    let last = get(queue, 1)
+    put(f, QUEUE, queue)
+    put(f, NEXT, 0)
+    put(f, BEFORE, last)
+    if last == 0 { put(queue, 0, f) } else { put(last, NEXT, f) }
+    put(queue, 1, f)
+}
+
+priv fn remove(f: u64) needs { std.Unsafe } {
+    let queue = get(f, QUEUE)
+    let before = get(f, BEFORE)
+    let next = get(f, NEXT)
+    if before == 0 { put(queue, 0, next) } else { put(before, NEXT, next) }
+    if next == 0 { put(queue, 1, before) } else { put(next, BEFORE, before) }
+    put(f, QUEUE, 0)
+}
+
+// Timers: a heap from slot 1, with the earliest first.
+priv fn place(thread: u64, slot: u64, f: u64) needs { std.Unsafe } {
+    put(thread + TIMERS, slot, f)
+    put(f, SLOT, slot)
+}
+
+/// Puts `f` in `slot` or, to keep the order, further up or down.
+priv fn settle(thread: u64, f: u64, slot: u64) needs { std.Unsafe } {
+    let timers = thread + TIMERS
+    let at = get(f, WAKE_AT)
+    let i = slot
+    while i > 1 && get(get(timers, i / 2), WAKE_AT) > at {
+        place(thread, i, get(timers, i / 2))
+        i = i / 2
+    }
+    let timed = get(thread, TIMED)
+    while i * 2 <= timed {
+        let c = i * 2
+        if c < timed && get(get(timers, c + 1), WAKE_AT) < get(get(timers, c), WAKE_AT) { c = c + 1 }
+        if get(get(timers, c), WAKE_AT) >= at { break }
+        place(thread, i, get(timers, c))
+        i = c
+    }
+    place(thread, i, f)
+}
+
+priv fn set_timer(f: u64, at: u64) needs { std.Unsafe } {
+    let thread = get(f, THREAD)
+    let timed = get(thread, TIMED) + 1
+    put(f, WAKE_AT, at)
+    // `settle` looks only at the slots around `f`, and this one is new.
+    place(thread, timed, f)
+    put(thread, TIMED, timed)
+    settle(thread, f, timed)
+}
+
+priv fn clear_timer(f: u64) needs { std.Unsafe } {
+    let slot = get(f, SLOT)
+    if slot == 0 { return }
+    let thread = get(f, THREAD)
+    let timed = get(thread, TIMED)
+    let last = get(thread + TIMERS, timed)
+    put(thread, TIMED, timed - 1)
+    put(f, SLOT, 0)
+    if last != f { settle(thread, last, slot) }
+}
+
+/// Makes every fiber whose time has come ready. One that waited for a key stops waiting for it.
+priv fn expire(thread: u64) needs { Sys, std.Unsafe } {
+    let time = now()
+    while get(thread, TIMED) > 0 {
+        let f = get(thread + TIMERS, 1)
+        if get(f, WAKE_AT) > time { return }
+        clear_timer(f)
+        if get(f, QUEUE) != 0 {
+            remove(f)
+            put(f, EXPIRED, 1)
+        }
+        push(thread + READY * 8, f)
+    }
+}
+
+/// Nothing can run, so the thread sleeps until the first timer.
+priv fn idle(thread: u64) needs { Sys, std.Unsafe } {
+    if get(thread, TIMED) == 0 { stop("every remaining fiber is waiting, and nothing is left to wake one") }
+    let at = get(get(thread + TIMERS, 1), WAKE_AT)
+    let time = now()
+    if at <= time { return }
+    put(thread, PAUSE, (at - time) / 1000000000)
+    put(thread, PAUSE + 1, (at - time) % 1000000000)
+    let _ = Sys.nanosleep(thread + PAUSE * 8, 0)
+}
+
+// Switching.
+priv fn pause(f: u64) needs { Sys, Call, std.Unsafe } { Call.switch(Sys.switch_address().raw(), f, get(f, THREAD), 0) }
+
+/// Saves the registers in `from` and continues `to`. `_setjmp` returns a second time when something continues
+/// `from`. The compiler does not know that, so nothing here may be used after it. Always call this through
+/// its address: inlined into a longer function, it could overwrite values that the function still needs.
+@c_fn("fiber_switch")
+pub fn switch_to(from: u64, to: u64, is_new: u32) {
+    provide { Sys } {
+        if Sys.save(from + REGISTERS) == 0 {
+            if is_new == 1 { let _ = Sys.setcontext(to + CONTEXT) } else { Sys.restore(to + REGISTERS, 1) }
+        }
+    }
+}
+
+/// Where a new fiber starts, on its own stack.
+@c_fn("fiber_entry")
+pub fn entry() {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let f = me()
+        let thread = get(f, THREAD)
+        Call.body(get(thread, BODY), get(f, INDEX).to_u32(), get(thread, BODY_CTX))
+        put(f, DONE, 1)
+        pause(f)
+    } }
+}
+
+priv fn prepare(block: u64, index: u64, thread: u64) needs { Sys, std.Unsafe } {
+    if Sys.mprotect(block, PAGE, 0) != 0 { stop("no guard page for a stack") }
+    let f = block + BLOCK - RECORD
+    put(f, INDEX, index)
+    put(f, THREAD, thread)
+    put(f, NEW, 1)
+    put(f, SELF, f)
+    let context = f + CONTEXT
+    if Sys.getcontext(context) != 0 { stop("getcontext failed") }
+    // Where the stack starts, its size, and no context to go to when `entry` returns, which it never does.
+    // This names only the top 4 KB. With the whole stack, each fiber used 245 KB of memory from the start.
+    // The fiber still uses all of it, because a stack grows down from the top.
+    put(context, 1, f - 4096)
+    put(context, 2, 4096)
+    put(context, 4, 0)
+    Sys.makecontext(context, Sys.entry_address(), 0)
+    push(thread + READY * 8, f)
+}
+
+/// The thread's loop. `body` and `ctx` are lent until it returns, when all fibers have finished.
+@c_fn("fiber_loop")
+pub fn thread_loop(n: u32, body: u64, ctx: u64) {
+    provide { std.Unsafe } { provide { Sys, Call } {
+        let count = n.to_u64()
+        // One block more than needed, to align the first. 3 is read and write, 0x1002 private and anonymous.
+        let bytes = (count + 1) * BLOCK + TIMERS + (count + 1) * 8
+        let memory = Sys.mmap(0, bytes, 3, 0x1002, -1, 0)
+        if memory == 18446744073709551615 { stop("no memory for the stacks") }
+        let first = memory + BLOCK - memory % BLOCK
+        let thread = first + count * BLOCK
+        put(thread, BODY, body)
+        put(thread, BODY_CTX, ctx)
+        for i in 0..count { prepare(first + i * BLOCK, i, thread) }
+        let left = count
+        while left > 0 {
+            if get(thread, TIMED) > 0 { expire(thread) }
+            let f = get(thread, READY)
+            if f == 0 { idle(thread); continue }
+            remove(f)
+            let is_new = get(f, NEW).to_u32()
+            put(f, NEW, 0)
+            Call.switch(Sys.switch_address().raw(), thread, f, is_new)
+            if get(f, DONE) == 1 { left = left - 1 }
+        }
+        let _ = Sys.munmap(memory, bytes)
+    } }
+}

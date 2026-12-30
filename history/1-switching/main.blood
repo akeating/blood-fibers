@@ -1,0 +1,86 @@
+namespace fibers
+
+extern service Fib {
+    fn spawn(kind: u32) -> u32 = "fib_spawn";
+    fn run() = "fib_run";
+    fn yield_now() = "fib_yield";
+    fn due() -> u32 = "fib_due";
+    fn switches() -> u64 = "fib_switches";
+    fn slice_us(us: u32) = "fib_slice_us";
+    fn report(id: u32, value: u64) = "fib_report";
+    fn result(id: u32) -> u64 = "fib_result";
+    fn finished_us(id: u32) -> u64 = "fib_finished_us";
+}
+
+const KIND_HEAP: u32 = 0
+const KIND_LONG: u32 = 1
+const KIND_SHORT: u32 = 2
+const KIND_UNCHECKED: u32 = 3
+
+/// Holds owned strings, a Vec and a Map on this fiber's stack across many switches.
+fn heap_work(id: u32) needs { Fib } {
+    let words: Vec<str> = []
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..2000 {
+        let word = "fiber $id keeps word number $i on the heap"
+        Fib.yield_now()
+        seen.insert(word.clone(), i)
+        words.push(move word)
+    }
+    let good: u64 = 0
+    for i in 0..2000 {
+        if words[i] == "fiber $id keeps word number $i on the heap" && (seen.lookup(words[i]) ?? 9999) == i { good = good + 1 }
+    }
+    Fib.report(id, good)
+}
+
+/// The check a compiler could insert: once per block of 256 steps.
+fn long_work() needs { Fib } {
+    let x = 1.0
+    for block in 0..200000 {
+        for i in 0..256 { x = std.f64.sin(x + i.to_f64()) }
+        if Fib.due() != 0 { Fib.yield_now() }
+    }
+    let _ = x.black_box()
+}
+
+/// The same calculation without the check.
+fn unchecked_work() {
+    let x = 1.0
+    for block in 0..200000 {
+        for i in 0..256 { x = std.f64.sin(x + i.to_f64()) }
+    }
+    let _ = x.black_box()
+}
+
+@export("blood_fiber_main")
+pub fn fiber_main(id: u32, kind: u32) needs { Fib } {
+    if kind == KIND_HEAP { heap_work(id) } else if kind == KIND_LONG { long_work() } else if kind == KIND_UNCHECKED { unchecked_work() }
+}
+
+/// Three long calculations, then a short task queued last.
+fn fairness(label: str, kind: u32, slice: u32) needs { Fib, std.sys.Stdio } {
+    Fib.slice_us(slice)
+    for _ in 0..3 { let _ = Fib.spawn(kind) }
+    let short = Fib.spawn(KIND_SHORT)
+    let t = std.perf.now_ns()
+    Fib.run()
+    let total = (std.perf.now_ns() - t) / 1000000
+    std.sys.Stdio.eprintln("$label: short task done at ${Fib.finished_us(short)} us, all done at $total ms, ${Fib.switches()} switches")
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    provide { Fib } {
+        for _ in 0..8 { let _ = Fib.spawn(KIND_HEAP) }
+        let t = std.perf.now_ns()
+        Fib.run()
+        let ms = (std.perf.now_ns() - t) / 1000000
+        let good: u64 = 0
+        for id in 0..8 { good = good + Fib.result(id.to_u32()) }
+        std.sys.Stdio.eprintln("heap: $good of 16000 entries intact after ${Fib.switches()} switches, $ms ms")
+        fairness("no checks       ", KIND_UNCHECKED, 0)
+        fairness("checks, no timer", KIND_LONG, 0)
+        fairness("checks, 10 ms   ", KIND_LONG, 10000)
+        fairness("checks, 1 ms    ", KIND_LONG, 1000)
+    }
+}

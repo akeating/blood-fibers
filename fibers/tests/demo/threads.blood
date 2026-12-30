@@ -1,0 +1,46 @@
+/// Work for several threads.
+namespace demo
+
+/// Arithmetic that takes about a microsecond for each of `n` rounds in a release build.
+pub fn calculate(n: u64) -> f64 {
+    let x = 0.0
+    for i in 0u64..n * 256 { x = std.f64.sin(x + i.to_f64()) }
+    x
+}
+
+/// `n` equal calculations of about 35 ms.
+pub fn calculations(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let done = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0u64..n {
+            tasks.push(fork { if calculate(16000).black_box() < 2.0 { let _ = done.fetch_add(1, .SeqCst) } })
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    done.load(.SeqCst)
+}
+
+/// `n` tasks that do nothing.
+fn leaves(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let ended = std.sync.Atomic.new(0u64)
+    std.tasks.for_n_unordered(n, n, { _ => let _ = ended.fetch_add(1, .SeqCst) })
+    ended.load(.SeqCst)
+}
+
+/// `n` tasks that each start `n` tasks that each start 32, and returns how many of the last ones ended. Blood
+/// does not accept a fork of the function that it is in, so the three levels are written out.
+pub fn tree(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let ended = std.sync.Atomic.new(0u64)
+    std.tasks.for_n_unordered(n, n, { _ =>
+        std.tasks.for_n_unordered(n, n, { _ => let _ = ended.fetch_add(leaves(32), .SeqCst) })
+    })
+    ended.load(.SeqCst)
+}
+
+/// `pairs` pairs of tasks that each exchange `n` messages. The tasks of a pair can be on different threads.
+pub fn pairs_of(pairs: u64, n: u64) -> u64 needs { std.tasks.Tasks } {
+    let right = std.sync.Atomic.new(0u64)
+    std.tasks.for_n_unordered(pairs, pairs, { _ => if round_trips(n) == n { let _ = right.fetch_add(1, .SeqCst) } })
+    right.load(.SeqCst)
+}

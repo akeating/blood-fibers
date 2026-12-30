@@ -1,0 +1,7 @@
+// expect: its name must start with pausing_
+namespace demo
+
+@inline(never)
+fn helper(n: u64) -> u64 { std.pausing.pausing_point(); n + 1 }
+@inline(never)
+fn pausing_f(n: u64) -> u64 { helper(n) * 2 }

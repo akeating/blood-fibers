@@ -1,0 +1,162 @@
+/// The same chat server without tasks. One loop watches all connections, and keeps in a table what each of them has
+/// received, still has to send, and which room it is in. Nothing in it may wait, except for the next event.
+namespace chat
+
+/// What a slow client may leave unread before the server drops it, about as much as MAX_WAITING messages.
+const MAX_UNSENT: u64 = 32768
+const LISTENER: u64 = 4294967295
+
+linear struct Conn {
+    fd: std.os.Fd,
+    slot: u64,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    /// How much of `tx` is sent.
+    sent: u64,
+    room: Option<u64>,
+    /// Whether the loop is told when the socket takes more.
+    waits_to_send: bool,
+    /// Whether it is in the list of those with something new to send.
+    listed: bool,
+    ended: bool,
+}
+
+/// `at[slot]` is where a connection is in `conns`. A connection keeps its slot, but not its place.
+linear struct Table { conns: Vec<Conn>, at: Vec<u64>, free: Vec<u64>, rooms: Vec<Vec<u64>>, changed: Vec<u64> }
+
+const NOWHERE: u64 = 18446744073709551615
+
+fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+
+fn put(mut t: Table, mut p: std.sys.Poller, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    let slot = std.Vec.try_pop(mut t.free) ?? t.at.len()
+    let watched: Option<()> = try { std.sys.Poll.register_fd(mut p, std.os.Fd.borrow(fd), std.sys.Token { raw: slot }, readable())? }
+    if watched is .None { std.sys.Net.close_quiet(move fd); t.free.push(slot); return }
+    if slot == t.at.len() { t.at.push(NOWHERE) }
+    t.at[slot] = t.conns.len()
+    t.conns.push(Conn { fd: move fd, slot, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, room: .None, waits_to_send: false, listed: false, ended: false })
+}
+
+/// Puts the slot on the list, so that `flush` sends what is new or closes the connection.
+fn list(mut t: Table, i: u64) {
+    if !t.conns[i].listed { t.conns[i].listed = true; t.changed.push(t.conns[i].slot) }
+}
+
+fn say(mut t: Table, room: u64, text: [u8]) {
+    let frame = text_frame(text)
+    for k in 0..t.rooms[room].len() {
+        let i = t.at[t.rooms[room][k]]
+        t.conns[i].tx.push_bytes(frame.view_of())
+        if t.conns[i].tx.len() - t.conns[i].sent > MAX_UNSENT { t.conns[i].ended = true }
+        list(mut t, i)
+    }
+}
+
+/// Handles all that the connection has received.
+fn take_messages(mut t: Table, i: u64) {
+    if t.conns[i].room is .None {
+        let h = hello(t.conns[i].rx.view_of()) ?? { if t.conns[i].rx.len() >= 8192 { t.conns[i].ended = true; list(mut t, i) }; return }
+        if h.reply.len == 0 { t.conns[i].ended = true; list(mut t, i); return }
+        let room = h.room % t.rooms.len()
+        t.conns[i].rx.consume(h.used)
+        t.conns[i].tx.push_bytes(std.bytes.of_str(h.reply))
+        t.conns[i].room = .Some(room)
+        t.rooms[room].push(t.conns[i].slot)
+        list(mut t, i)
+    }
+    let room = t.conns[i].room ?? return
+    while !t.conns[i].ended {
+        match next(mut t.conns[i].rx) {
+            .More => return,
+            .Text { text } => say(mut t, room, text.view_of()),
+            .Ping { data } => { t.conns[i].tx.push_bytes(pong_frame(data.view_of()).view_of()); list(mut t, i) },
+            .Other => (),
+            .End => { t.conns[i].ended = true; list(mut t, i) },
+        }
+    }
+}
+
+fn read(mut t: Table, i: u64) needs { std.sys.Net } {
+    let rx = std.mem.replace(mut t.conns[i].rx, std.bytes.Bytes.new())
+    let nothing_yet = false
+    let got: u64 = try { std.sys.Net.recv_upto(t.conns[i].fd, mut rx, 4096)? } catch {
+        std.sys.IoError { kind, .. } => { nothing_yet = kind is .WouldBlock; 0 }
+    }
+    t.conns[i].rx = rx
+    if nothing_yet { return }
+    if got == 0 { t.conns[i].ended = true; list(mut t, i) } else { take_messages(mut t, i) }
+    if t.conns[i].rx.len() == 0 { t.conns[i].rx = std.bytes.Bytes.new() }
+}
+
+fn close(mut t: Table, mut p: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let last = t.conns.len() - 1
+    let slot = t.conns[i].slot
+    if t.conns[i].room is .Some(room) {
+        let k = 0u64
+        while t.rooms[room][k] != slot { k = k + 1 }
+        let _ = std.Vec.try_remove(mut t.rooms[room], k)
+    }
+    t.at[t.conns[last].slot] = i
+    t.at[slot] = NOWHERE
+    t.free.push(slot)
+    let gone: Option<Conn> = try { std.Vec.swap_remove(mut t.conns, i)? }
+    match move gone {
+        .Some(c) => {
+            let Conn { fd, .. } = move c
+            let _: Option<()> = try { std.sys.Poll.deregister_fd(mut p, std.os.Fd.borrow(fd))? }
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => (),
+    }
+}
+
+/// Sends what the sockets take now, and asks to be told when a full one takes more.
+fn flush(mut t: Table, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let changed = std.mem.replace(mut t.changed, [])
+    for slot in changed {
+        let i = t.at[slot]
+        if i == NOWHERE { continue }
+        t.conns[i].listed = false
+        while !t.conns[i].ended && t.conns[i].sent < t.conns[i].tx.len() {
+            let n: u64 = try { std.sys.Net.send_from(t.conns[i].fd, t.conns[i].tx, t.conns[i].sent)? } catch {
+                std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { t.conns[i].ended = true }; break }
+            }
+            t.conns[i].sent = t.conns[i].sent + n
+        }
+        if t.conns[i].ended { close(mut t, mut p, i); continue }
+        let rest = t.conns[i].sent < t.conns[i].tx.len()
+        if !rest { t.conns[i].tx = std.bytes.Bytes.new(); t.conns[i].sent = 0 }
+        if rest != t.conns[i].waits_to_send {
+            t.conns[i].waits_to_send = rest
+            let want = if rest { readable().with(.Writable) } else { readable() }
+            let _: Option<()> = try { std.sys.Poll.modify_fd(mut p, std.os.Fd.borrow(t.conns[i].fd), std.sys.Token { raw: slot }, want)? }
+        }
+    }
+}
+
+fn run_loop(listener: std.os.Fd, rooms: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut p, std.os.Fd.borrow(listener), std.sys.Token { raw: LISTENER }, readable())?
+    let t = Table { conns: [], at: [], free: [], rooms: [], changed: [] }
+    defer { let Table { conns, .. } = move t; for c in move conns { let Conn { fd, .. } = move c; std.sys.Net.close_quiet(move fd) } }
+    for _ in 0..rooms { t.rooms.push([]) }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        std.sys.Poll.wait(mut p, mut events, .None)?
+        for e in events {
+            if e.token.raw == LISTENER {
+                while true {
+                    let s: Option<std.os.Fd> = try { std.sys.Net.accept_nonblocking(listener)? }
+                    match s { .Some(fd) => put(mut t, mut p, move fd), .None => break }
+                }
+                continue
+            }
+            let i = t.at[e.token.raw]
+            if i == NOWHERE { continue }
+            if e.writable { list(mut t, i) }
+            if e.readable || e.hangup || e.error { read(mut t, i) }
+        }
+        flush(mut t, mut p)
+    }
+}

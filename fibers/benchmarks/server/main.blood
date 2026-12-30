@@ -1,0 +1,86 @@
+/// Serves HTTP with Blood's `http` package in ordinary tasks. The only choice is what runs the tasks:
+/// `server fibers N` or `server pool N`, with N server loops of one connection each. A third argument is the
+/// port of the server that `/query` and `/proxy` ask.
+namespace server
+
+@derive(http.Api)
+service Demo {
+    @http.get(path: "/fast")
+    fn fast() -> str
+    /// Waits, as a call to a database would.
+    @http.get(path: "/slow")
+    fn slow() -> str
+    /// Waits 8 seconds, long enough for 10,000 clients to wait at the same time.
+    @http.get(path: "/long")
+    fn long() -> str
+    /// Calculates for about 300 ms without a pause.
+    @http.get(path: "/heavy")
+    fn heavy() -> str
+    /// Asks another server over a blocking socket, as a database driver would.
+    @http.get(path: "/query")
+    fn query() -> str
+    /// Asks another server with `http`'s client.
+    @http.get(path: "/proxy")
+    fn proxy() -> str
+}
+
+layer Demo.Live(backend: u16): Demo needs { std.sys.Clock, std.sys.Net, http.Client } {
+    fn fast() -> str { "fast" }
+    fn slow() -> str { std.sys.Clock.sleep(std.time.millis(100)); "slow" }
+    fn long() -> str { std.sys.Clock.sleep(std.time.millis(8000)); "long" }
+    fn heavy() -> str { let x = 0.0; for i in 0u64..12_000_000 { x = std.f64.sin(x + i.to_f64()) }; if x < 2.0 { "heavy" } else { "wrong" } }
+    fn query() -> str { try { "query: ${ask_backend(backend)?}" } catch { std.sys.IoError { kind, .. } => "failed: $kind" } }
+    fn proxy() -> str {
+        try {
+            let r = http.Client.get("http://127.0.0.1:$backend/")?
+            "proxy: ${r.text() ?? "not text"}"
+        } catch { e => "failed: $e" }
+    }
+}
+
+/// Sends a line and returns the reply. The other server closes the connection after it.
+fn ask_backend(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move s)
+    std.sys.Net.send(s, std.bytes.of_str("question\n"))?
+    let reply = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(s, mut reply, 1024)? > 0 {}
+    std.bytes.to_str(reply.view_of()) ?? "not text"
+}
+
+fn serve_loop(listener: std.os.Fd, backend: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let local = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    // `queue_at_cap` leaves further connections for the other loops. Otherwise `http` closes them.
+    let options = http.ServeOptions { max_conns: 1, config: http.Config { queue_at_cap: true } }
+    provide { http.DnsLookup, http.ClientFetch(local), Demo.Live(backend), Demo.Http.App } {
+        try { http.serve_on(listener, options, { _ => http.TickAction.Continue })? } catch {
+            std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("server ended: $kind $path")
+            _ => std.sys.Stdio.eprintln("two routes conflict")
+        }
+    }
+}
+
+fn serve_all(listener: std.os.Fd, loops: u32, backend: u16)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..loops { all.push(fork { serve_loop(listener, backend) }) }
+        for t in move all { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let runner = std.sys.Env.arg(0) ?? "fibers"
+    let loops = std.num.parse_u32(std.sys.Env.arg(1) ?? "100") ?? 100
+    let backend = std.num.parse_u16(std.sys.Env.arg(2) ?? "0") ?? 0
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        std.sys.Stdio.eprintln("port ${std.sys.Net.local_port(listener)?}")
+        if runner == "pool" { provide { std.tasks.PoolTasks } { serve_all(listener, loops, backend) } }
+        else { provide { std.tasks.FiberTasks } { serve_all(listener, loops, backend) } }
+    }
+}

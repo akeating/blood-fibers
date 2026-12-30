@@ -1,0 +1,138 @@
+/// `MODE RUNNER ACTORS ...` with RUNNER `pool`, or `fibers` in the version that `fibers.sh` builds.
+/// `rest`: each actor gets one message, then all are silent for 6 s.
+/// `quick MESSAGES TASKS`: handlers that only add.
+/// `waits RATE SECONDS WAIT_MS TASKS`: messages for actors picked at random, and handlers that wait.
+/// `asks TASKS`: half of the actors ask the other half at the same moment, and give up after 5 s.
+/// `own`: the older design, a task and a channel for each actor, silent for 6 s.
+namespace act
+
+struct Account { id: u64, balance: u64, count: u64, last: u64 }
+
+fn account(i: u64) -> Account { Account { id: i, balance: 0, count: 0, last: 0 } }
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+fn nap(ms: u64) needs { std.tasks.Tasks } { let _ = try { std.tasks.sleep(std.time.millis(ms.to_i64()))? } }
+
+fn rest(n: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let t = now()
+    let h = new<Account, u64, ()>(n, 24, { i => account(i) })
+    std.sys.Stdio.eprintln("made ${n} in ${(now() - t) / 1000000} ms")
+    let _ = run(h, 24, { _, _, mut s, move m => { s.balance = s.balance + m; s.count = s.count + 1 } },
+        { a, _ => { nap(2000); for i in 0..n { send(a, i, 1) }; std.sys.Stdio.eprintln("sent"); nap(4000) } })
+    let total = 0u64
+    end(move h, { _, move s => { total = total + s.balance } })
+    std.sys.Stdio.eprintln("total ${total}")
+}
+
+@overflow(wrap)
+fn grind(from: u64, steps: u64) -> u64 { let x = from; for i in 0..steps { x = (x ^ i) * 6364136223846793005 + 1 }; x }
+
+fn quick(n: u64, messages: u64, tasks: u64, steps: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let h = new<Account, u64, ()>(n, tasks, { i => account(i) })
+    let t = now()
+    // Four chains per task: each message makes the actor send the next one, to an actor far away.
+    let chains = tasks * 4
+    let each = messages / chains
+    let _ = run(h, tasks, { a, me, mut s, move left => { s.balance = s.balance + 1; s.last = grind(s.last, steps); if left > 1 { send(a, (me.who * 7 + 13) % n, left - 1) } } },
+        { a, _ => for c in 0..chains { send(a, c * 7919 % n, each) } })
+    let ns = now() - t
+    let total = 0u64
+    end(move h, { _, move s => { total = total + s.balance } })
+    std.sys.Stdio.eprintln("${total} messages, ${tasks} tasks: ${total * 1000 / (ns / 1000000)} per second, ${ns / total} ns each")
+}
+
+const STEP: u64 = 100000
+const STEPS: u64 = 600000
+
+fn waits(n: u64, rate: u64, seconds: u64, wait_ms: u64, most: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let h = new<Account, u64, ()>(n, most, { i => account(i) })
+    let late: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..STEPS { late.push(std.sync.Atomic.new(0u64)) }
+    let t = now()
+    let tasks = run(h, std.num.min(24, most), { _, _, mut s, move sent => {
+        let before = s.count
+        nap(wait_ms)
+        s.count = before + 1
+        add(late[std.num.min((now() - sent) / STEP, STEPS - 1)], 1)
+    } }, { a, _ => {
+        let r = std.rand.seeded(7)
+        let sent = 0u64
+        while sent < rate * seconds {
+            let due = std.num.min((now() - t) * rate / 1000000000, rate * seconds)
+            while sent < due { send(a, r.below(n), t + sent * 1000000000 / rate); sent = sent + 1 }
+            nap(1)
+        }
+    } })
+    let ms = (now() - t) / 1000000
+    let total = 0u64
+    end(move h, { _, move s => { total = total + s.count } })
+    let line = "${total} messages in ${ms} ms, ${tasks} tasks, waited:"
+    for p in [50u64, 99, 100] {
+        let left = std.num.max(total * p / 100, 1)
+        let k = 0u64
+        while k < STEPS { let c = value(late[k]); if c >= left { break }; left = left - c; k = k + 1 }
+        line = "${line} ${p}% ${k / 10}.${k % 10} ms"
+    }
+    std.sys.Stdio.eprintln(line)
+}
+
+enum Talk { Start { with: u64 }, Question { to: Ticket } }
+
+fn asks(n: u64, most: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let h = new<u64, Talk, u64>(n, most, { _ => 0 })
+    let good = std.sync.Atomic.new(0u64)
+    let late = std.sync.Atomic.new(0u64)
+    let t = now()
+    let tasks = run(h, std.num.min(24, most), { a, me, mut s, move m => match m {
+        .Start { with } => {
+            let got = ask(a, me, with, 5000000000, { move t => .Question { to: t } }) catch { _ => 0 }
+            if got == 1 { add(good, 1) } else { add(late, 1) }
+            s = s + got
+        },
+        .Question { to } => answer(a, to, 1),
+    } }, { a, _ => for i in 0..n / 2 { send(a, i, .Start { with: n / 2 + i }) } })
+    end(move h, { _, move _ => () })
+    std.sys.Stdio.eprintln("${n / 2} questions: ${value(good)} answered, ${value(late)} given up, ${(now() - t) / 1000000} ms, ${tasks} tasks")
+}
+
+fn own(n: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let boxes: Vec<std.sync.Channel<u64>> = []
+    for _ in 0..n { boxes.push(std.sync.Channel.unbounded<u64>()) }
+    let total = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..n { tasks.push(fork {
+            let s = account(i)
+            try { while true { s.balance = s.balance + std.sync.Channel.recv(boxes[i])? } } catch { std.sync.ChannelClosed => () }
+            add(total, s.balance)
+        }) }
+        nap(2000)
+        for i in 0..n { let _ = std.sync.Channel.try_send(boxes[i], 1) }
+        std.sys.Stdio.eprintln("sent")
+        nap(4000)
+        for i in 0..n { std.sync.Channel.close(boxes[i]) }
+        for t in move tasks { t.join_ok() }
+    }
+    for b in move boxes { std.sync.Channel.release(move b) }
+    std.sys.Stdio.eprintln("total ${value(total)}")
+}
+
+fn number(i: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.arg(i) ?? "0") ?? 0 }
+
+fn choose() needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    match std.sys.Env.arg(0) ?? "" {
+        "rest" => rest(number(2)),
+        "quick" => quick(number(2), number(3), number(4), number(5)),
+        "waits" => waits(number(2), number(3), number(4), number(5), number(6)),
+        "asks" => asks(number(2), number(3)),
+        "own" => own(number(2)),
+        _ => (),
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } {
+    provide { std.sys.Clock.Live } {
+        if (std.sys.Env.arg(1) ?? "pool") == "pool" { provide { std.tasks.PoolTasks } { choose() } }
+        // `fibers.sh` changes the next line for the version that runs on fibers.
+        else { provide { std.tasks.PoolTasks } { choose() } }
+    }
+}

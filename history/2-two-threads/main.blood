@@ -1,0 +1,79 @@
+namespace fibers2
+
+extern service Fib {
+    fn spawn(kind: u32) -> u32 = "fib_spawn";
+    fn run() = "fib_run";
+    fn yield_now() = "fib_yield";
+    fn worker() -> u32 = "fib_worker";
+    fn moves(id: u32) -> u64 = "fib_moves";
+    fn report(id: u32, value: u64) = "fib_report";
+    fn result(id: u32) -> u64 = "fib_result";
+}
+
+/// Owned strings, a Vec and a Map, allocated on one thread and grown or freed on another.
+fn heap_work() -> u64 needs { Fib } {
+    let words: Vec<str> = []
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..2000 {
+        let word = "a word long enough for the heap, number $i"
+        Fib.yield_now()
+        seen.insert(word.clone(), i)
+        words.push(move word)
+    }
+    let good: u64 = 0
+    for i in 0..2000 { if (seen.lookup(words[i]) ?? 9999) == i { good = good + 1 } }
+    good
+}
+
+/// Heap allocations the thread's counter reports for 100 boxed strings.
+fn counted(pause: bool) -> u64 needs { Fib } {
+    let before = std.perf.heap_allocs()
+    for i in 0..100 {
+        let s = "a string long enough for the heap, number $i"
+        if pause { Fib.yield_now() }
+        let _ = s.len().black_box()
+    }
+    std.perf.heap_allocs().wrapping_sub(before)
+}
+
+/// Allows 150 allocations and makes about 100.
+@budget(max_heap_allocs: 150)
+fn budgeted() -> u64 needs { Fib } {
+    let total: u64 = 0
+    for i in 0..100 {
+        let s = "a string long enough for the heap, number $i"
+        Fib.yield_now()
+        total = total + s.len()
+    }
+    total
+}
+
+/// Locks on one thread and unlocks on the other, 1000 times.
+fn locked() -> u64 needs { Fib } {
+    let m = std.sync.Mutex.new<u64>(0)
+    for _ in 0..1000 { m.with { mut v => v = v + 1; Fib.yield_now() } }
+    std.sync.Mutex.into_inner(move m)
+}
+
+@export("blood_fiber_main")
+pub fn fiber_main(id: u32, kind: u32) needs { Fib } {
+    let r: u64 = 0
+    if kind == 0 { r = heap_work() }
+    if kind == 1 { r = counted(false) }
+    if kind == 2 { r = counted(true) }
+    if kind == 3 { r = budgeted() }
+    if kind == 4 { r = locked() }
+    Fib.report(id, r)
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, Fib } {
+        let kind = std.num.parse_u32(std.os.args()[0])?
+        for _ in 0..4 { let _ = Fib.spawn(kind) }
+        Fib.run()
+        let line = "results"
+        let moves: u64 = 0
+        for id in 0..4 { line.push(" ${Fib.result(id.to_u32())}"); moves = moves + Fib.moves(id.to_u32()) }
+        std.sys.Stdio.eprintln("$line  (moved between threads $moves times)")
+    }
+}

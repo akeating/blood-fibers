@@ -1,0 +1,226 @@
+namespace fibers
+
+fn ms_since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }
+
+fn ignore(move _n: u64) {}
+
+/// About `blocks` * 5 microseconds of arithmetic.
+fn work(blocks: u64) -> bool needs { Fib } {
+    let x = 0.5f64
+    for _ in 0..blocks {
+        for i in 0..256 { x = std.f64.sin(x + i.to_f64()) }
+        Fib.pause_if_due()
+    }
+    x < 2.0
+}
+
+/// How many blocks fiber `i` calculates.
+fn length(kind: u32, i: u32) -> u64 {
+    if kind == 0 { 5000 }
+    else if kind == 1 { if i % 4 == 0 { 20000 } else { 0 } }
+    else { (i.to_u64() * 7919) % 10001 }
+}
+
+/// Runs 48 fibers on 4 threads both ways.
+fn compare(name: str, kind: u32) needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let done = std.sync.Atomic.new(0u32)
+    let start = std.sys.Clock.now()
+    run_on(4, 48) { i => if work(length(kind, i)) { let _ = done.fetch_add(1, .SeqCst) } }
+    let fixed = ms_since(start)
+    let again = std.sys.Clock.now()
+    run_shared(4, 48) { i => if work(length(kind, i)) { let _ = done.fetch_add(1, .SeqCst) } }
+    std.sys.Stdio.eprintln("${name}: run_on ${fixed} ms, run_shared ${ms_since(again)} ms (${done.load(.SeqCst)} of 96 done)")
+}
+
+fn balance() needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    compare("all equal", 0)
+    compare("every fourth fiber long, the rest empty", 1)
+    compare("lengths from 0 to 10000", 2)
+}
+
+/// 48 fibers start and wait, which spreads them evenly. Then every fourth one has a long calculation.
+/// All of those are likely to be on the same thread, because the threads got the fibers in turn.
+fn started() needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    for kind in 0u32..3 {
+        let done = std.sync.Atomic.new(0u32)
+        let moves = std.sync.Atomic.new(0u64)
+        let start = std.sys.Clock.now()
+        let body_start = std.sync.Atomic.new(0u32)
+        if kind == 0 { run_on(4, 48) { i => wait_then_work(i, body_start, done, moves) } }
+        else if kind == 1 { run_shared(4, 48) { i => wait_then_work(i, body_start, done, moves) } }
+        else { run_moving(4, 48) { i => wait_then_work(i, body_start, done, moves) } }
+        let name = if kind == 0 { "run_on" } else if kind == 1 { "run_shared" } else { "run_moving" }
+        std.sys.Stdio.eprintln("${name}: ${ms_since(start)} ms, ${moves.load(.SeqCst)} fibers ended on another thread (${done.load(.SeqCst)} of 48 done)")
+    }
+}
+
+fn wait_then_work(i: u32, waiting: std.sync.Atomic<u32>, done: std.sync.Atomic<u32>, moves: std.sync.Atomic<u64>) needs { Fib } {
+    let first = Fib.thread()
+    let _ = waiting.fetch_add(1, .SeqCst)
+    while waiting.load(.SeqCst) < 48 { Fib.sleep_ms(1) }
+    if work(length(1, i)) { let _ = done.fetch_add(1, .SeqCst) }
+    if Fib.thread() != first { let _ = moves.fetch_add(1, .SeqCst) }
+}
+
+/// Every fiber holds an arena open at the same time.
+fn arenas() needs { Fib, std.tasks.Tasks, std.sys.Stdio } {
+    for count in [1u32, 100, 1000, 5000] {
+        let good = std.sync.Atomic.new(0u32)
+        run(count) { i =>
+            provide { std.mem.Arena } {
+                let xs = std.slice.new<u32>(1000, i)
+                Fib.sleep_ms(20)
+                if xs[0] == i && xs[999] == i { let _ = good.fetch_add(1, .SeqCst) }
+            }
+        }
+        std.sys.Stdio.eprintln("${count} fibers with 4 KB in an arena each: ${good.load(.SeqCst)} correct, peak memory ${Fib.peak_mb()} MB")
+    }
+}
+
+/// Counts the leaves of a binary tree, with one fiber for each of its 1048575 nodes. Each thread adds to
+/// its own counter, 128 bytes from the next, so that the counting does not slow the other threads down.
+fn tree(threads: u32) needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let counters: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..threads * 16 { counters.push(std.sync.Atomic.new(0u64)) }
+    let start = std.sys.Clock.now()
+    run_shared(threads, 1) { i =>
+        let node = if i == 0 { 1u32 } else { i }
+        if node < 524288 { Fib.spawn(node * 2); Fib.spawn(node * 2 + 1) }
+        else { let _ = counters[(Fib.thread() * 16).to_u64()].fetch_add(1, .Relaxed) }
+    }
+    let ns = (std.sys.Clock.now() - start) / 1048575
+    let leaves = 0u64
+    for t in 0..threads { leaves = leaves + counters[(t * 16).to_u64()].load(.SeqCst) }
+    std.sys.Stdio.eprintln("${threads} threads: ${leaves} leaves, ${ns} ns per fiber, peak memory ${Fib.peak_mb()} MB")
+}
+
+/// Passes 200000 items from a sender to a receiver, then one item back and forth 50000 times.
+fn messages(threads: u32) needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let ch = Channel.new<u64>(64)
+    let back = Channel.new<u64>(1)
+    let sum = std.sync.Atomic.new(0u64)
+    let start = std.sys.Clock.now()
+    run_on(threads, 2) { i =>
+        if i == 0 { for n in 0u64..200000 { let _ = ch.send(n) } }
+        else { for _ in 0..200000 { let _ = sum.fetch_add(ch.recv() ?? 0, .Relaxed) } }
+    }
+    let one_way = ms_since(start)
+    let began = std.sys.Clock.now()
+    run_on(threads, 2) { i =>
+        for n in 0u64..50000 {
+            if i == 0 { let _ = ch.send(n); let _ = back.recv() ?? 0 } else { let _ = back.send(ch.recv() ?? 0) }
+        }
+    }
+    let round = (std.sys.Clock.now() - began) / 50000
+    std.sys.Stdio.eprintln("${threads} threads: 200000 messages in ${one_way} ms (sum ${sum.load(.SeqCst)}, expected 19999900000); a round trip takes ${round} ns")
+    Channel.release_with(move ch, ignore)
+    Channel.release_with(move back, ignore)
+}
+
+/// 8 fibers use one lock 20000 times each, pausing now and then while they hold it.
+fn locks(threads: u32) needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let m = Mutex.new(0u64)
+    let start = std.sys.Clock.now()
+    run_on(threads, 8) { _ => for n in 0..20000 { m.with { mut v => { let old = v; if n % 16 == 0 { Fib.yield_now() }; v = old + 1 } } } }
+    std.sys.Stdio.eprintln("${threads} threads: ${Mutex.into_inner(move m)} of 160000 in ${ms_since(start)} ms")
+}
+
+/// How many clients `serve` takes.
+const CLIENTS: u32 = 2000
+
+/// A buffer for the worker to change, and where to send it back.
+linear struct Page { text: Vec<u8>, used: u64, reply: Sink<Vec<u8>> }
+
+fn drop_page(move page: Page) needs { Fib } {
+    let Page { reply, .. } = move page
+    Sink.release(move reply)
+}
+
+fn drop_text(move _t: Vec<u8>) {}
+
+/// Changes each buffer to upper case in place, for every connection.
+fn upper_case(inbox: Channel<Page>) needs { Fib } {
+    while true {
+        let Page { text, used, reply } = try { inbox.recv()? } catch { std.sync.ChannelClosed => return }
+        for i in 0..used { if text[i] >= 97 && text[i] <= 122 { text[i] = text[i] - 32 } }
+        let _ = reply.send(move text)
+        Sink.release(move reply)
+    }
+}
+
+/// Reads from the client, lends each buffer to the worker, and writes back the result.
+fn shout(s: Socket, inbox: Channel<Page>) needs { Fib } fails { std.os.Errno } {
+    let replies = Channel.new<Vec<u8>>(1)
+    defer Channel.release_with(move replies, drop_text)
+    // Keep one address for the whole connection. Releasing the last one closes the channel.
+    let address = replies.sink()
+    defer Sink.release(move address)
+    let buffer: Vec<u8> = Vec.filled<u8>(1024, 0)
+    while true {
+        let used = s.read(mut buffer)?
+        if used == 0 { return }
+        if inbox.send(Page { text: move buffer, used, reply: address.share() }) is .Some(back) { drop_page(move back); return }
+        buffer = try { replies.recv()? } catch { std.sync.ChannelClosed => return }
+        s.write(buffer[0..used])?
+    }
+}
+
+/// Prints its port, serves `CLIENTS` connections, then stops. Starts a fiber as each client arrives.
+fn serve(threads: u32) needs { Fib, std.tasks.Tasks, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let _ = Fib.allow_open_files(10240)?
+    let listener = Listener.open(0)?
+    defer Listener.release(move listener)
+    std.sys.Stdio.write_out("${listener.port()?}\n")?
+    let inbox = Channel.new<Page>(64)
+    defer Channel.release_with(move inbox) { move page => drop_page(move page) }
+    let left = std.sync.Atomic.new(CLIENTS)
+    let dropped = std.sync.Atomic.new(0u32)
+    let not_accepted = std.sync.Atomic.new(0i32)
+    let by_thread = Mutex.new([0u32, 0, 0, 0, 0, 0, 0, 0])
+    let accepted = Channel.new<Socket>(64)
+    defer Channel.release_with(move accepted) { move s => Socket.release(move s) }
+    // Fiber 0 changes text, fiber 1 accepts, and every other fiber serves one connection.
+    run_shared(threads, 2) { i =>
+        if i == 0 { upper_case(inbox) }
+        else if i == 1 {
+            for n in 0..CLIENTS {
+                if (try { listener.accept()? } catch { std.os.Errno { code } => { not_accepted.store(code, .SeqCst); Option<Socket>.None } }) is .Some(s) {
+                    if accepted.send(move s) is .Some(back) { Socket.release(move back) }
+                    Fib.spawn(n + 2)
+                } else if left.fetch_sub(1, .SeqCst) == 1 { inbox.close() }
+            }
+        } else if (try { Option.Some(accepted.recv()?) } catch { std.sync.ChannelClosed => Option<Socket>.None }) is .Some(s) {
+            by_thread.with { mut counts => { let t = Fib.thread().to_u64() % 8; counts[t] = counts[t] + 1 } }
+            try { shout(s, inbox)? } catch { std.os.Errno { .. } => { let _ = dropped.fetch_add(1, .SeqCst) } }
+            Socket.release(move s)
+            if left.fetch_sub(1, .SeqCst) == 1 { inbox.close() }
+        }
+    }
+    let counts = Mutex.into_inner(move by_thread)
+    std.sys.Stdio.write_out("connections by thread: ${counts[0]} ${counts[1]} ${counts[2]} ${counts[3]}\n")?
+    std.sys.Stdio.write_out("server: ${dropped.load(.SeqCst)} connections ended with an error, last accept error ${not_accepted.load(.SeqCst)}, peak memory ${Fib.peak_mb()} MB\n")?
+}
+
+/// Every fiber, on every thread, waits for a message that nobody sends.
+fn deadlock() needs { Fib, std.tasks.Tasks } {
+    let ch = Channel.new<u64>(1)
+    run_on(4, 8) { _ => { let _ = ch.recv() ?? 0 } }
+    Channel.release_with(move ch, ignore)
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.os.Errno, std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? ""
+    provide { Fib, std.tasks.PoolTasks } {
+        if mode == "balance" { balance() }
+        else if mode == "tree" { for threads in [1u32, 2, 4, 8] { tree(threads) } }
+        else if mode == "started" { started() }
+        else if mode == "arenas" { arenas() }
+        else if mode == "probes" { probes() }
+        else if mode == "probe-tasks" { probe("tasks inside fibers", 7, 2) }
+        else if mode == "messages" { messages(1); messages(2) }
+        else if mode == "locks" { locks(1); locks(4) }
+        else if mode == "serve" { serve(4)? }
+        else if mode == "deadlock" { deadlock() }
+        else { std.sys.Stdio.eprintln("modes: arenas started probes probe-tasks balance tree messages locks serve deadlock") }
+    }
+}

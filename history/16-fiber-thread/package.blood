@@ -1,0 +1,11 @@
+Package {
+    name: "fibers"
+    entry: "fibers.main"
+    // Functions of the system library, and two of this package that are called by address.
+    ffi: Ffi {
+        symbols: [
+            "_setjmp", "_longjmp", "getcontext", "makecontext", "setcontext", "mmap", "munmap", "mprotect", "memmove"
+            "calloc", "free", "write", "abort", "nanosleep", "clock_gettime_nsec_np", "fiber_*", "@indirect"
+        ]
+    }
+}

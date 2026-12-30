@@ -1,0 +1,65 @@
+/// Lets a scheduler written in C run fibers. Blood keeps the state below per thread, and compiled code
+/// reads and writes it directly. A scheduler that switches stacks must swap it at every switch, so that
+/// each fiber has its own. `state` is the address of 9 `u64` words that the scheduler keeps for a fiber.
+///
+/// These are `signal_safe` because Blood saves the arena position around other functions that C calls,
+/// and restores it on return. That would undo the swap.
+namespace std.rt;
+
+/// Fills the words for a fiber that has not started. It has no arena block yet: the first allocation in
+/// an arena gets one, as for a thread that C started. Its counts begin at 0, without limits.
+@c_fn("blood_fiber_init", signal_safe: true)
+@overflow(wrap)
+pub fn fiber_init(state: u64) {
+    let w: u64 = 0;
+    while w < 9 { rt_store_u64(state, w * 8, if w == 4 || w == 7 { std.u64.MAX } else { 0u64 }); w = w + 1 }
+}
+
+@overflow(wrap)
+priv fn fiber_swap_cell(state: u64, word: u64, now: u64) -> u64 {
+    let next: u64 = rt_load_u64(state, word * 8);
+    rt_store_u64(state, word * 8, now);
+    next
+}
+
+/// Exchanges the arena, the allocation counts, the `@budget` limits on them and the open scopes. Not the
+/// arena's size, which is the same for the whole program. Call it just before switching to the fiber, and
+/// again just after switching back, on the same thread.
+@c_fn("blood_fiber_swap", signal_safe: true)
+@overflow(wrap)
+pub fn fiber_swap(state: u64) {
+    rt_state_set(STATE_ARENA_BASE, fiber_swap_cell(state, 0, rt_state_get(STATE_ARENA_BASE)));
+    rt_state_set(STATE_ARENA_WM, fiber_swap_cell(state, 1, rt_state_get(STATE_ARENA_WM)));
+    rt_state_set(STATE_ARENA_DROPS, fiber_swap_cell(state, 2, rt_state_get(STATE_ARENA_DROPS)));
+    rt_state_set(STATE_HEAP_ALLOCS, fiber_swap_cell(state, 3, rt_state_get(STATE_HEAP_ALLOCS)));
+    rt_state_set(STATE_HEAP_DEADLINE, fiber_swap_cell(state, 4, rt_state_get(STATE_HEAP_DEADLINE)));
+    rt_state_set(STATE_HEAP_BYTES, fiber_swap_cell(state, 5, rt_state_get(STATE_HEAP_BYTES)));
+    rt_state_set(STATE_BUFFER_COPIES, fiber_swap_cell(state, 6, rt_state_get(STATE_BUFFER_COPIES)));
+    rt_state_set(STATE_COPY_DEADLINE, fiber_swap_cell(state, 7, rt_state_get(STATE_COPY_DEADLINE)));
+    rt_state_set(STATE_ACTIVE_SCOPE, fiber_swap_cell(state, 8, rt_state_get(STATE_ACTIVE_SCOPE)));
+}
+
+/// Frees the arena block of a fiber that has finished, if it ever needed one. Call it while the fiber's
+/// state is swapped in.
+@c_fn("blood_fiber_finish")
+pub fn fiber_free_arena() {
+    let base: u64 = rt_state_get(STATE_ARENA_BASE);
+    if base == 0 { return }
+    arena_release();
+    rt_state_set(STATE_ARENA_BASE, 0u64);
+    rt_state_set(STATE_ARENA_WM, 0u64);
+    arena_block_free(base)
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service FiberHookSys {
+    @c_symbol("blood_fiber_init") fn init() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_fiber_swap") fn swap() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_fiber_finish") fn finish() -> std.ffi.CFn<u64>;
+}
+
+/// The addresses of [[fiber_init]], [[fiber_swap]] and [[fiber_free_arena]], for a C scheduler to call.
+/// Asking for them also keeps them in the program, which otherwise leaves out what no Blood code uses.
+pub fn std.rt.fiber_hooks() -> (u64, u64, u64) {
+    provide { FiberHookSys } { (std.ffi.CFn.raw(FiberHookSys.init()), std.ffi.CFn.raw(FiberHookSys.swap()), std.ffi.CFn.raw(FiberHookSys.finish())) }
+}

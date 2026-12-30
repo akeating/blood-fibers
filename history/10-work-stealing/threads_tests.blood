@@ -1,0 +1,180 @@
+namespace fibers
+
+test "fibers are spread over the threads and stay on theirs" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ran = std.sync.Atomic.new(0u32)
+        let moved = std.sync.Atomic.new(0u32)
+        run_on(4, 1000) { i =>
+            for _ in 0..20 { if Fib.thread() != i % 4 { let _ = moved.fetch_add(1, .SeqCst) }; Fib.yield_now() }
+            let _ = ran.fetch_add(1, .SeqCst)
+        }
+        assert ran.load(.SeqCst) == 1000
+        assert moved.load(.SeqCst) == 0
+    }
+}
+
+test "threads run at the same time" {
+    provide { Fib, std.tasks.PoolTasks } {
+        // Each fiber holds its thread until all four have arrived, which needs four threads at once.
+        let arrived = std.sync.Atomic.new(0u32)
+        run_on(4, 4) { _ => { let _ = arrived.fetch_add(1, .SeqCst); while arrived.load(.SeqCst) < 4 {} } }
+        assert arrived.load(.SeqCst) == 4
+    }
+}
+
+/// `pairs` senders and `pairs` receivers share a channel that holds `room` items.
+fn relay(threads: u32, pairs: u32, room: u64, each: u64) -> (u64, u64) needs { Fib, std.tasks.Tasks } {
+    let ch = Channel.new<u64>(room)
+    let sum = std.sync.Atomic.new(0u64)
+    let count = std.sync.Atomic.new(0u64)
+    let senders = std.sync.Atomic.new(pairs)
+    run_on(threads, pairs * 2) { i =>
+        if i < pairs {
+            for n in 0..each { let _ = ch.send(i.to_u64() * each + n) }
+            if senders.fetch_sub(1, .SeqCst) == 1 { ch.close() }
+        } else {
+            while true {
+                let item = try { ch.recv()? } catch { std.sync.ChannelClosed => return }
+                let _ = sum.fetch_add(item, .SeqCst)
+                let _ = count.fetch_add(1, .SeqCst)
+            }
+        }
+    }
+    Channel.release_with(move ch, drop_number)
+    (count.load(.SeqCst), sum.load(.SeqCst))
+}
+
+test "no wake is missed when threads send and receive at once" {
+    provide { Fib, std.tasks.PoolTasks } {
+        // Little room makes both sides wait often. A missed wake would stop the program or hang.
+        for room in [1u64, 2, 7] {
+            for pairs in [1u32, 2, 5] {
+                let (count, sum) = relay(4, pairs, room, 4000)
+                let total = pairs.to_u64() * 4000
+                assert count == total
+                assert sum == total * (total - 1) / 2
+            }
+        }
+    }
+}
+
+test "deadlines and wakes from other threads do not lose or repeat an item" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ch = Channel.new<u64>(1)
+        let sum = std.sync.Atomic.new(0u64)
+        let count = std.sync.Atomic.new(0u64)
+        let timeouts = std.sync.Atomic.new(0u64)
+        let senders = std.sync.Atomic.new(20u32)
+        run_on(4, 70) { i =>
+            if i < 20 {
+                for n in 0..50 { Fib.sleep_ms((n * 7 + i.to_u64()) % 4); let _ = ch.send(i.to_u64() * 50 + n) }
+                if senders.fetch_sub(1, .SeqCst) == 1 { ch.close() }
+            } else {
+                while true {
+                    try {
+                        let _ = sum.fetch_add(ch.recv_within(i.to_u64() % 5)?, .SeqCst)
+                        let _ = count.fetch_add(1, .SeqCst)
+                    } catch {
+                        TimedOut => { let _ = timeouts.fetch_add(1, .SeqCst) },
+                        std.sync.ChannelClosed => return,
+                    }
+                    Fib.yield_now()
+                }
+            }
+        }
+        assert count.load(.SeqCst) == 1000
+        assert sum.load(.SeqCst) == 499500
+        assert timeouts.load(.SeqCst) > 0
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "a lock works across threads" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let m = Mutex.new(0u64)
+        run_on(4, 16) { i => for n in 0..2000 { m.with { mut v => { let old = v; if (n + i.to_u64()) % 8 == 0 { Fib.yield_now() }; v = old + 1 } } } }
+        assert Mutex.into_inner(move m) == 32000
+    }
+}
+
+test "a lock's deadline and its release on another thread do not clash" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let m = Mutex.new(0u64)
+        let got = std.sync.Atomic.new(0u64)
+        let gave_up = std.sync.Atomic.new(0u64)
+        run_on(4, 16) { i =>
+            for _ in 0..40 {
+                if (m.with_within(1 + i.to_u64() % 3) { mut v => { let old = v; Fib.sleep_ms(1); v = old + 1 } }) is .Some(_) { let _ = got.fetch_add(1, .SeqCst) }
+                else { let _ = gave_up.fetch_add(1, .SeqCst) }
+            }
+        }
+        assert got.load(.SeqCst) + gave_up.load(.SeqCst) == 640
+        assert gave_up.load(.SeqCst) > 0
+        assert Mutex.into_inner(move m) == got.load(.SeqCst)
+    }
+}
+
+test "threads share a listener, and stop reaches all of them" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let good = std.sync.Atomic.new(0u32)
+        for _ in 0..20 {
+            if open() is .Some(l) {
+                let port = port_of(l)
+                let left = std.sync.Atomic.new(40u32)
+                run_on(4, 56) { i =>
+                    if i < 16 { echo_each(l) } else {
+                        if ping(port, 65) == 65 { let _ = good.fetch_add(1, .SeqCst) }
+                        if left.fetch_sub(1, .SeqCst) == 1 { l.stop() }
+                    }
+                }
+                Listener.release(move l)
+            }
+        }
+        assert good.load(.SeqCst) == 800
+    }
+}
+
+test "a finished thread does not stop the others" {
+    provide { Fib, std.tasks.PoolTasks } {
+        // Threads 1 to 3 finish at once. The two fibers on thread 0 still have work.
+        let ch = Channel.new<u64>(1)
+        let sum = std.sync.Atomic.new(0u64)
+        run_on(4, 5) { i =>
+            if i == 0 { for n in 0..100 { let _ = ch.send(n); Fib.yield_now() } }
+            else if i == 4 { for _ in 0..100 { let _ = sum.fetch_add(ch.recv() ?? 0, .SeqCst) } }
+        }
+        assert sum.load(.SeqCst) == 4950
+        // More threads than fibers.
+        let ran = std.sync.Atomic.new(0u32)
+        run_on(4, 1) { _ => { let _ = ran.fetch_add(1, .SeqCst) } }
+        assert ran.load(.SeqCst) == 1
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "a wake that comes just before a wait is not missed" {
+    provide { Fib, std.tasks.PoolTasks } {
+        // Two threads pass one item back and forth, so each wake matters: no later one makes up for it.
+        // The reply is delayed by a different amount each time, to meet the other side at every point
+        // between its failed try and its wait.
+        let there = Channel.new<u64>(1)
+        let back = Channel.new<u64>(1)
+        let wrong = std.sync.Atomic.new(0u64)
+        let spin = std.sync.Atomic.new(0u64)
+        run_on(2, 2) { i =>
+            for n in 0u64..60000 {
+                for _ in 0..(n * 7 + i.to_u64() * 3) % 97 { let _ = spin.fetch_add(1, .Relaxed) }
+                if i == 0 {
+                    let _ = there.send(n)
+                    if (back.recv() ?? 0) != n { let _ = wrong.fetch_add(1, .SeqCst) }
+                } else {
+                    if (there.recv() ?? 0) != n { let _ = wrong.fetch_add(1, .SeqCst) }
+                    let _ = back.send(n)
+                }
+            }
+        }
+        assert wrong.load(.SeqCst) == 0
+        Channel.release_with(move there, drop_number)
+        Channel.release_with(move back, drop_number)
+    }
+}

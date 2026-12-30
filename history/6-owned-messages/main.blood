@@ -1,0 +1,123 @@
+/// Actors that send each other owned data. A message moves: the sender gives up the buffer, and the
+/// receiver may change it. Actors are ordinary Blood tasks, and an address is a channel's `Sink`.
+namespace owned
+
+extern service Memory {
+    fn address(data: [u8]) -> u64 = "buffer_address";
+}
+
+/// `linear` makes the compiler refuse any path that forgets a request, so `reply` cannot be lost.
+///
+/// These fields are in a struct because of a cost in Blood 0.0.25: matching a `linear enum` variant
+/// that has several fields copies its `Vec`. Matching a variant that holds one struct does not.
+pub linear struct Request { text: Vec<u8>, reply: std.sync.Sink<Vec<u8>> }
+
+pub linear enum Job {
+    /// Change `text` to upper case and send it to `reply`.
+    Shout(Request),
+    /// Send `text` back unchanged.
+    Echo(Request),
+}
+
+/// Sends `text` to `to`. Returns it if the receiver has stopped.
+priv fn answer(move to: std.sync.Sink<Vec<u8>>, move text: Vec<u8>) -> Option<Vec<u8>> {
+    let sent = to.send(move text)
+    std.sync.Sink.release(move to)
+    match move sent {
+        .Ok(_) => Option<Vec<u8>>.None,
+        .Err(e) => match move e { .Full { item } => Option.Some(move item), .Closed { item } => Option.Some(move item) },
+    }
+}
+
+/// The actor. It works in the sender's buffer, because the buffer is now its own.
+pub fn worker(inbox: std.sync.Channel<Job>) {
+    while true {
+        let job = try { inbox.recv()? } catch { std.sync.ChannelClosed => return }
+        match move job {
+            .Shout(r) => {
+                let Request { text, reply } = move r
+                for i in 0..text.len() {
+                    let b = text[i]
+                    if b >= 97 && b <= 122 { text[i] = b - 32 }
+                }
+                let _ = answer(move reply, move text)
+            }
+            .Echo(r) => {
+                let Request { text, reply } = move r
+                let _ = answer(move reply, move text)
+            }
+        }
+    }
+}
+
+/// Releases a message that no actor will handle, and returns its text.
+priv fn give_up(move job: Job) -> Vec<u8> {
+    let r = match move job { .Shout(r) => r, .Echo(r) => r }
+    let Request { text, reply } = move r
+    std.sync.Sink.release(move reply)
+    text
+}
+
+/// Sends a job. If the actor has stopped, the text comes back.
+pub fn tell(inbox: std.sync.Channel<Job>, move job: Job) -> Option<Vec<u8>> {
+    match move inbox.send(move job) {
+        .Ok(_) => Option<Vec<u8>>.None,
+        .Err(e) => match move e {
+            .Full { item } => Option.Some(give_up(move item)),
+            .Closed { item } => Option.Some(give_up(move item)),
+        },
+    }
+}
+
+/// Sends `size` bytes to the actor and back `rounds` times. Returns whether the buffer stayed at one
+/// address, and the average round trip in nanoseconds.
+fn round_trips(inbox: std.sync.Channel<Job>, size: u64, rounds: u64) -> (bool, u64) needs { Memory } {
+    let replies = std.sync.Channel.new<Vec<u8>>(1)
+    defer std.sync.Channel.release(move replies)
+    // Releasing a channel's last sink closes it, so keep one for the whole loop.
+    let sink = replies.sink()
+    defer std.sync.Sink.release(move sink)
+    let text: Vec<u8> = Vec.filled<u8>(size, 97)
+    let home = Memory.address(text)
+    let same = true
+    let t = std.perf.now_ns()
+    for _ in 0..rounds {
+        let _ = tell(inbox, move Job.Echo(Request { text: std.mem.take(mut text), reply: sink.share() }))
+        text = try { replies.recv()? } catch { std.sync.ChannelClosed => return (false, 0) }
+        if Memory.address(text) != home || text.len() != size { same = false }
+    }
+    (same, (std.perf.now_ns() - t) / rounds)
+}
+
+fn shout(inbox: std.sync.Channel<Job>, s: str) -> str {
+    let replies = std.sync.Channel.new<Vec<u8>>(1)
+    defer std.sync.Channel.release(move replies)
+    let _ = tell(inbox, move Job.Shout(Request { text: std.bytes.of_str(s), reply: replies.sink() }))
+    let text = try { replies.recv()? } catch { std.sync.ChannelClosed => return "" }
+    std.bytes.to_str(text) ?? ""
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks, Memory } {
+        let inbox = std.sync.Channel.new<Job>(4)
+        scope {
+            let actor = fork { worker(inbox) }
+            std.sys.Stdio.eprintln("shout: ${shout(inbox, "a string that was sent, changed and returned")}")
+            for size in [1024u64, 1048576, 268435456] {
+                let r = round_trips(inbox, size, 2000)
+                std.sys.Stdio.eprintln("$size bytes: same buffer ${r.0}, round trip ${r.1} ns")
+            }
+            let big: Vec<u8> = Vec.filled<u8>(268435456, 97)
+            let t = std.perf.now_ns()
+            let copy = big.clone()
+            std.sys.Stdio.eprintln("for comparison, one copy of ${copy.len()} bytes: ${std.perf.now_ns() - t} ns")
+            std.sync.Channel.close(inbox)
+            std.tasks.Task.join_ok(move actor)
+        }
+        let replies = std.sync.Channel.new<Vec<u8>>(1)
+        let back = tell(inbox, move Job.Echo(Request { text: std.bytes.of_str("not lost"), reply: replies.sink() }))
+        if back is .Some(text) { std.sys.Stdio.eprintln("the actor has stopped, so the text came back: ${std.bytes.to_str(text) ?? ""}") }
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.close_drain(move inbox) { move job => { let _ = give_up(move job) } }
+    }
+}

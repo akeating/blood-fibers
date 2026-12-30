@@ -1,0 +1,136 @@
+/// `outside MODE N RUNNER`: tasks that make calls which wait outside the program. RUNNER is `fibers`, `pool` or
+/// `none`. MODE is `one` (one task reads a small file N times), `many` (N tasks read it once), `save` (N tasks each
+/// save a file), `lookup` (N tasks each look up a name), `input` (a task reads standard input beside a clock that
+/// ticks N times) or `signal` (the same with a signal).
+namespace outside
+
+/// `tasks` tasks read `path` `each` times. Returns the bytes read.
+fn reads(path: str, tasks: u64, each: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let sum = 0u64
+    scope {
+        let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+        for _ in 0..tasks { all.push(fork { read_many(path, each) }) }
+        for t in move all { sum = sum + std.tasks.Task.join_ok(move t) }
+    }
+    sum
+}
+
+fn read_many(path: str, each: u64) -> u64 needs { std.sys.Fs } {
+    let into = std.bytes.Bytes.new()
+    let sum = 0u64
+    for _ in 0..each {
+        into.clear()
+        let _ = try std.sys.Fs.read_into(path, mut into)
+        sum = sum + into.len()
+    }
+    sum
+}
+
+/// A clock that ticks each millisecond beside a task that waits for standard input. Returns the longest gap.
+fn input(n: u64) -> str needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let text = ""
+    let gap = 0u64
+    scope {
+        let reader = fork {
+            let into = std.bytes.Bytes.new()
+            loop { match try std.sys.Stdio.read_in(mut into) { .Ok(0) => break, .Ok(_) => (), .Err(_) => break } }
+            "${into.len()}"
+        }
+        let ticker = fork { longest_gap(n) }
+        gap = std.tasks.Task.join_ok(move ticker)
+        text = std.tasks.Task.join_ok(move reader)
+    }
+    "$text bytes of input, longest gap ${gap / 1000} us"
+}
+
+fn longest_gap(n: u64) -> u64 needs { std.sys.Clock } {
+    let gap = 0u64
+    let last = std.sys.Clock.now()
+    for _ in 0..n {
+        std.sys.Clock.sleep(std.time.millis(1))
+        let now = std.sys.Clock.now()
+        if now - last > gap { gap = now - last }
+        last = now
+    }
+    gap
+}
+
+/// The same clock beside a task that waits for the signal `SIGHUP`.
+fn signal(n: u64) -> str needs { std.sys.Signals, std.sys.Clock, std.tasks.Tasks } {
+    let got = false
+    let gap = 0u64
+    scope {
+        let waiter = fork { wait_signal() }
+        let ticker = fork { longest_gap(n) }
+        gap = std.tasks.Task.join_ok(move ticker)
+        got = std.tasks.Task.join_ok(move waiter)
+    }
+    "signal ${if got { "came" } else { "missed" }}, longest gap ${gap / 1000} us"
+}
+
+fn wait_signal() -> bool needs { std.sys.Signals } {
+    let got: Option<bool> = try {
+        let w = std.sys.Signals.open([std.sys.Signal.Hup])?
+        let s = try std.sys.Signals.wait(w, .None)
+        std.sys.SignalWatcher.close(move w)?
+        s is .Ok(.Some(_))
+    }
+    got ?? false
+}
+
+/// `n` tasks each save a file, which waits for the disk, beside a clock that ticks each millisecond.
+fn saves(n: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let saved = 0u64
+    let gap = 0u64
+    let done: Option<()> = try {
+        let dir = std.test.TempDir.with_prefix("outside")?
+        let path = dir.path().clone()
+        scope {
+            let all: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            let ticker = fork { longest_gap(100) }
+            for i in 0..n { all.push(fork { (try std.sys.Fs.write("$path/$i", std.bytes.of_str("some text"))).is_ok() }) }
+            for t in move all { if std.tasks.Task.join_ok(move t) { saved = saved + 1 } }
+            gap = std.tasks.Task.join_ok(move ticker)
+        }
+        dir.close()?
+    }
+    "$saved files saved${if done is .None { " (folder not removed)" } else { "" }}, longest gap ${gap / 1000} us"
+}
+
+/// `n` tasks each look up a name that does not exist, beside the same clock.
+fn lookups(n: u64) -> str needs { std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    let missing = 0u64
+    let gap = 0u64
+    scope {
+        let all: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+        let ticker = fork { longest_gap(100) }
+        for i in 0..n { all.push(fork { (try std.sys.Dns.resolve("no-such-name-$i.localhost.invalid")).is_err() }) }
+        for t in move all { if std.tasks.Task.join_ok(move t) { missing = missing + 1 } }
+        gap = std.tasks.Task.join_ok(move ticker)
+    }
+    "$missing names not found, longest gap ${gap / 1000} us"
+}
+
+fn work(mode: str, n: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+    match mode {
+        "save" => saves(n),
+        "lookup" => lookups(n),
+        "input" => input(n),
+        "signal" => signal(n),
+        "one" => "${reads("/etc/hosts", 1, n)} bytes",
+        _ => "${reads("/etc/hosts", n, 1)} bytes",
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Signals } {
+    let mode = std.sys.Env.arg(0) ?? "one"
+    let n = std.num.parse_u64(std.sys.Env.arg(1) ?? "1000") ?? 1000
+    let start = std.sys.Clock.now()
+    let result = match std.sys.Env.arg(2) ?? "fibers" {
+        "pool" => provide { std.tasks.PoolTasks } { work(mode, n) },
+        "none" => "${read_many("/etc/hosts", n)} bytes",
+        _ => provide { std.tasks.FiberTasks } { work(mode, n) },
+    }
+    let ns = std.sys.Clock.now() - start
+    std.sys.Stdio.eprintln("$result, ${ns / 1000000} ms, ${ns / n} ns each")
+}

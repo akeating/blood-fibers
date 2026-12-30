@@ -1,0 +1,142 @@
+namespace fibers
+
+// What goes wrong in compiled Blood code when a fiber pauses or changes threads. Blood keeps some state
+// per thread, such as the position in the current arena, and does not know that fibers share a thread.
+
+struct Oops { who: u64, step: u64 }
+
+/// 0: carry on. 1: let the other fibers of this thread run. 2: go to the next thread.
+fn rest(how: u32) needs { Fib } { if how == 1 { Fib.yield_now() } else if how == 2 { Fib.hop() } }
+
+fn heap(i: u64, how: u32) -> u64 needs { Fib } {
+    let words: Vec<str> = []
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for n in 0u64..300 {
+        let word = "a word long enough for the heap, number $n of $i"
+        rest(how)
+        seen.insert(word.clone(), n)
+        words.push(move word)
+    }
+    let wrong = 0u64
+    for n in 0u64..300 { if (seen.lookup(words[n]) ?? 9999) != n { wrong = wrong + 1 } }
+    wrong
+}
+
+/// Fails, and lets others run before the error reaches the caller.
+fn fails_then_rests(i: u64, n: u64, how: u32) needs { Fib } fails { Oops } {
+    defer rest(how)
+    fail Oops { who: i, step: n }
+}
+
+/// Lets others run, then fails.
+fn rests_then_fails(i: u64, n: u64, how: u32) needs { Fib } fails { Oops } {
+    rest(how)
+    fail Oops { who: i, step: n }
+}
+
+fn errors_after(i: u64, how: u32) -> u64 needs { Fib } {
+    let wrong = 0u64
+    for n in 0u64..300 {
+        try { fails_then_rests(i, n, how)?; wrong = wrong + 1 } catch { Oops { who, step } => { if who != i || step != n { wrong = wrong + 1 } } }
+    }
+    wrong
+}
+
+fn errors_before(i: u64, how: u32) -> u64 needs { Fib } {
+    let wrong = 0u64
+    for n in 0u64..300 {
+        try { rests_then_fails(i, n, how)?; wrong = wrong + 1 } catch { Oops { who, step } => { if who != i || step != n { wrong = wrong + 1 } } }
+    }
+    wrong
+}
+
+/// Fills a slice in an arena, pauses, and checks it. Sizes and numbers of pauses vary, as they would in
+/// a program. If they are all equal, each fiber gets back the same place and nothing looks wrong.
+fn arena(i: u64, how: u32) -> u64 needs { Fib } {
+    let wrong = 0u64
+    for n in 0u64..300 {
+        provide { std.mem.Arena } {
+            let tag = i * 1000 + n
+            let size = 16 + (n * 7 + i * 5) % 50
+            let xs = std.slice.new<u64>(size, tag)
+            for _ in 0..i % 3 + 1 { rest(how) }
+            let bad = false
+            for k in 0..size { if xs[k] != tag { bad = true } }
+            if bad { wrong = wrong + 1 }
+        }
+    }
+    wrong
+}
+
+struct Big { who: u64, text: str, more: str, steps: Vec<u64> }
+
+fn fails_big(i: u64, n: u64, how: u32) needs { Fib } fails { Big } {
+    defer rest(how)
+    rest(how)
+    fail Big { who: i, text: "a text long enough for the heap, $i", more: "another text long enough for the heap, $n", steps: [n, i, n] }
+}
+
+fn big_errors(i: u64, how: u32) -> u64 needs { Fib } {
+    let wrong = 0u64
+    for n in 0u64..300 {
+        try { fails_big(i, n, how)?; wrong = wrong + 1 } catch {
+            Big { who, text, more, steps } => {
+                if who != i || text != "a text long enough for the heap, $i" || more != "another text long enough for the heap, $n" || steps[0] != n || steps[1] != i { wrong = wrong + 1 }
+            }
+        }
+    }
+    wrong
+}
+
+/// Starts two of Blood's own tasks inside a fiber, and pauses before joining them.
+fn tasks(i: u64, how: u32) -> u64 needs { Fib, std.tasks.Tasks } {
+    let wrong = 0u64
+    for n in 0u64..50 {
+        let sum = 0u64
+        scope {
+            let a = fork { i * 1000 + n }
+            rest(how)
+            let b = fork { n }
+            rest(how)
+            sum = std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+        }
+        if sum != i * 1000 + n * 2 { wrong = wrong + 1 }
+    }
+    wrong
+}
+
+fn allocs(i: u64, how: u32) -> u64 needs { Fib } {
+    let before = std.perf.heap_allocs()
+    for n in 0u64..100 {
+        let s = "a string long enough for the heap, number $n of $i"
+        rest(how)
+        let _ = s.len().black_box()
+    }
+    let counted = std.perf.heap_allocs().wrapping_sub(before)
+    if counted == 100 { 0 } else { 1 }
+}
+
+fn one(kind: u32, i: u64, how: u32) -> u64 needs { Fib, std.tasks.Tasks } {
+    if kind == 5 { arena(i, how) } else if kind == 6 { big_errors(i, how) } else if kind == 7 { tasks(i, how) } else if kind == 0 { heap(i, how) } else if kind == 1 { errors_after(i, how) } else if kind == 2 { errors_before(i, how) } else { allocs(i, how) }
+}
+
+fn probe(name: str, kind: u32, how: u32) needs { Fib, std.tasks.Tasks, std.sys.Stdio } {
+    let wrong = std.sync.Atomic.new(0u64)
+    // With 7 threads and 300 moves, fibers end on another thread than they started on.
+    if how == 2 { run_moving(7, 8) { f => { let _ = wrong.fetch_add(one(kind, f.to_u64(), how), .SeqCst) } } }
+    else { run(8) { f => { let _ = wrong.fetch_add(one(kind, f.to_u64(), how), .SeqCst) } } }
+    let way = if how == 0 { "no pauses" } else if how == 1 { "one thread, pausing" } else { "moving" }
+    std.sys.Stdio.eprintln("${name}, ${way}: ${wrong.load(.SeqCst)} wrong")
+}
+
+/// Runs every probe that does not end the program.
+fn probes() needs { Fib, std.tasks.Tasks, std.sys.Stdio } {
+    for how in 0u32..3 {
+        probe("heap data", 0, how)
+        probe("error, then pause", 1, how)
+        probe("pause, then error", 2, how)
+        probe("large errors", 6, how)
+        probe("allocation count", 4, how)
+        probe("arena", 5, how)
+    }
+}

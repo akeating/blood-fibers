@@ -1,0 +1,66 @@
+/// Lets a paused run say what it waits for, and a scheduler start and resume runs of any type.
+/// Uses the parts of `std/rt/pausing.blood` from experiment 13.
+namespace std.rt;
+
+/// A saved run: 8 words that describe where its values are, 3 words of reason, and room for the values.
+/// A run that needs more room gets a separate block of at least 4,096 bytes from [[cont_scratch_grow]].
+/// Without this room every paused run had one: 100,000 sleeping tasks took 547 MB.
+priv const PAUSE_RUN_BYTES: u64 = 256u64
+priv const PAUSE_RUN_HEAD: u64 = 96u64
+
+/// Pauses as [[pause_leaf]] does, and leaves the reason for the scheduler: three numbers that this file
+/// does not look at.
+@inline(never)
+@overflow(wrap)
+pub fn pause_leaf_for(a: u64, b: u64, c: u64) {
+    let base: u64 = rt_tls_addr<RtTls>();
+    if rt_load_u64(base, TLS_CONT_STATE) == CONT_STATE_RESUMING {
+        rt_store_u64(base, TLS_CONT_STATE, CONT_STATE_RUNNING);
+        return
+    }
+    let scratch: u64 = cont_block_alloc(PAUSE_RUN_BYTES);
+    let room: u64 = scratch + PAUSE_RUN_HEAD;
+    let end: u64 = (scratch + PAUSE_RUN_BYTES) & CONT_SCRATCH_ALIGN_MASK;
+    // The words of a `ContScratch`: base, limit, cursor, is_heap, heap_raw, inline_buf, inline_cap,
+    // max_align. Values are saved from the end downwards.
+    rt_store_u64(scratch, 0, end);
+    rt_store_u64(scratch, 8, room);
+    rt_store_u64(scratch, 16, end);
+    rt_store_u64(scratch, 24, 0u64);
+    rt_store_u64(scratch, 32, 0u64);
+    rt_store_u64(scratch, 40, room);
+    rt_store_u64(scratch, 48, PAUSE_RUN_BYTES - PAUSE_RUN_HEAD);
+    rt_store_u64(scratch, 56, 1u64);
+    rt_store_u64(scratch, 64, a);
+    rt_store_u64(scratch, 72, b);
+    rt_store_u64(scratch, 80, c);
+    rt_store_u64(base, TLS_CONT_END, scratch);
+    rt_store_u64(base, TLS_CONT_STATE, CONT_STATE_PARKING)
+}
+
+/// The three numbers of a run saved by [[pause_leaf_for]].
+pub fn pause_reason(saved: u64) -> (u64, u64, u64) {
+    (rt_load_u64(saved, 64), rt_load_u64(saved, 72), rt_load_u64(saved, 80))
+}
+
+/// Call before the function of a new run (`saved` 0), or of a saved one.
+@inline(never)
+pub fn pause_before(saved: u64) {
+    if pause_keep_reserve() == 0 { rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64) }
+    if saved != 0 { pause_enter(saved) }
+}
+
+/// Call after that function returned. Frees `saved`, and returns the newly saved run, or 0 at the end.
+@inline(never)
+pub fn pause_after(saved: u64) -> u64 {
+    let next = pause_settle();
+    if saved != 0 { pause_forget(saved) }
+    next
+}
+
+/// Frees a saved run. It does not free the owned values in it, which only the resumed run could do.
+pub fn pause_forget(saved: u64) {
+    let raw: u64 = rt_load_u64(saved, 32);
+    if raw != 0 { rt_free_host(raw) }
+    cont_block_free(saved, PAUSE_RUN_BYTES)
+}

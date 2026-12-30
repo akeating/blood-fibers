@@ -1,0 +1,85 @@
+/// Long calculations beside short tasks, and what the checks in loops cost.
+namespace long
+
+fn ms(since: u64) -> u64 { (std.perf.now_ns() - since) / 1000000 }
+
+/// About 0.4 s of calculation that never waits.
+fn long_loop(t0: u64) -> u64 {
+    let x = 1.0
+    for i in 0..40000000u64 { x = std.f64.sqrt(x + i.to_f64()) }
+    let _ = x.black_box()
+    ms(t0)
+}
+fn fib(n: u64) -> u64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+fn long_calls(t0: u64) -> u64 { let _ = fib(39u64.black_box()).black_box(); ms(t0) }
+/// `while` with a step that depends on the data.
+fn long_while(t0: u64) -> u64 {
+    let total = 0u64
+    for n in 1..1500000u64 { let k = n; while k > 1 { k = if k % 2 == 0 { k / 2 } else { 3 * k + 1 }; total += 1 } }
+    let _ = total.black_box()
+    ms(t0)
+}
+
+fn long_work(kind: u64, t0: u64) -> u64 { if kind == 0 { long_loop(t0) } else if kind == 1 { long_calls(t0) } else { long_while(t0) } }
+
+/// Three long tasks are started before a short one, and a fifth sleeps for 5 ms. Prints when each was done.
+fn slices(kind: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    scope {
+        let a = fork { long_work(kind, t0) }
+        let b = fork { long_work(kind, t0) }
+        let c = fork { long_work(kind, t0) }
+        let short = fork { ms(t0) }
+        let nap = fork { let _ = try { std.tasks.sleep(std.time.millis(5))? } catch { _ => () }; ms(t0) }
+        let rn = std.tasks.Task.join_ok(move nap)
+        let rs = std.tasks.Task.join_ok(move short)
+        let long = [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)]
+        let name = if kind == 0 { "loop " } else if kind == 1 { "calls" } else { "while" }
+        std.sys.Stdio.eprintln("$name: short done after $rs ms, 5 ms sleep after $rn ms, long after ${long[0]} ${long[1]} ${long[2]} ms")
+    }
+}
+
+fn sum(xs: [u64]) -> u64 { let s = 0u64; for x in xs { s = s.wrapping_add(x) }; s }
+fn poly(xs: [f64]) -> f64 { let s = 0.0; for x in xs { s = s + x * x * 0.5 + 1.0 }; s }
+fn scale(mut xs: Vec<f64>) { for i in 0..xs.len() { xs[i] = xs[i] * 1.0000001 + 0.5 } }
+fn small(n: u64) -> u64 { let s = 0u64; for i in 0..n { s = s.wrapping_add(i ^ s) }; s }
+fn matrix(a: [f64], b: [f64], mut c: Vec<f64>, n: u64) {
+    for i in 0..n { for j in 0..n { let s = 0.0; for k in 0..n { s = s + a[i * n + k] * b[k * n + j] }; c[i * n + j] = s } }
+}
+fn sieve(n: u64) -> u64 {
+    let gone = std.buf.filled<bool>(n, false)
+    let count = 0u64
+    let i = 2u64
+    while i < n { if !gone.get(i) { count += 1; let j = i * i; while j < n { gone.set(j, true); j += i } }; i += 1 }
+    count
+}
+
+/// The best time of `rounds`, in nanoseconds.
+fn best(rounds: u64, body: u64 -> ()) -> u64 {
+    let least = std.u64.MAX
+    for _ in 0..rounds { let t = std.perf.now_ns(); body(0); least = std.num.min(least, std.perf.now_ns() - t) }
+    least
+}
+fn say(name: str, ns: u64) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$name ${ns / 1000} us") }
+fn cost() needs { std.sys.Stdio } {
+    let xs: Vec<u64> = [i.black_box() for i in 0..1000000u64]
+    let fs: Vec<f64> = [i.to_f64() for i in 0..1000000u64]
+    let gs = fs.clone()
+    let m: Vec<f64> = [i.to_f64() * 0.5 for i in 0..40000u64]
+    let r: Vec<f64> = [0.0 for _ in 0..40000u64]
+    let words: Vec<str> = ["w${i * 7919 % 100003}" for i in 0..50000u64]
+    say("sum of 1,000,000 numbers   ", best(200, { _ => let _ = sum(xs).black_box() }))
+    say("the same sum with `while`  ", best(200, { _ => let _ = sum_to_len(xs).black_box() }))
+    say("floating point, 1,000,000  ", best(100, { _ => let _ = poly(fs).black_box() }))
+    say("change a list, 1,000,000   ", best(100, { _ => scale(mut gs) }))
+    say("1,000,000 loops of 5       ", best(20, { _ => for i in 0..1000000u64 { let _ = small(5u64.black_box()).black_box() } }))
+    say("matrix, 200 x 200          ", best(20, { _ => matrix(m, m, mut r, 200) }))
+    say("primes below 1,000,000     ", best(20, { _ => let _ = sieve(1000000u64.black_box()).black_box() }))
+    say("fib(30)                    ", best(20, { _ => let _ = fib(30u64.black_box()).black_box() }))
+    say("strings in a map, 50,000   ", best(20, { _ =>
+        let map: Map<str, u64> = Map.new()
+        for w in words { let _ = map.insert(w.clone(), (map.lookup(w) ?? 0) + 1) }
+        let _ = map.len().black_box()
+    }))
+}
+fn sum_to_len(xs: Vec<u64>) -> u64 { let s = 0u64; let i = 0u64; while i < xs.len() { s = s.wrapping_add(xs[i]); i += 1 }; s }

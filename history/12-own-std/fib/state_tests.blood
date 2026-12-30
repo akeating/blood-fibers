@@ -1,0 +1,82 @@
+namespace fibers
+
+test "each fiber has its own arena" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let wrong = std.sync.Atomic.new(0u64)
+        run(8) { i => { let _ = wrong.fetch_add(arena(i.to_u64(), 1), .SeqCst) } }
+        run_on(4, 32) { i => { let _ = wrong.fetch_add(arena(i.to_u64(), 1), .SeqCst) } }
+        run_shared(4, 32) { i => { let _ = wrong.fetch_add(arena(i.to_u64(), 1), .SeqCst) } }
+        assert wrong.load(.SeqCst) == 0
+    }
+}
+
+test "arenas hold more than one block, and inner ones end first" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let wrong = std.sync.Atomic.new(0u64)
+        run(6) { i =>
+            for n in 0u64..5 {
+                provide { std.mem.Arena } {
+                    let tag = i.to_u64() * 100 + n
+                    // 2.4 MB, so it does not fit in a block.
+                    let big = std.slice.new<u64>(300000, tag)
+                    for _ in 0..i % 3 + 1 { Fib.yield_now() }
+                    let inner = small_sum(tag + 1)
+                    Fib.yield_now()
+                    if inner != (tag + 1) * 64 || big[0] != tag || big[299999] != tag { let _ = wrong.fetch_add(1, .SeqCst) }
+                }
+            }
+        }
+        assert wrong.load(.SeqCst) == 0
+    }
+}
+
+fn small_sum(tag: u64) -> u64 needs { Fib } {
+    provide { std.mem.Arena } {
+        let xs = std.slice.new<u64>(64, tag)
+        Fib.yield_now()
+        let sum = 0u64
+        for x in xs { sum = sum + x }
+        sum
+    }
+}
+
+test "an arena around the whole run is untouched" {
+    provide { Fib, std.tasks.PoolTasks } {
+        provide { std.mem.Arena } {
+            let outer = std.slice.new<u64>(1000, 7)
+            let wrong = std.sync.Atomic.new(0u64)
+            run(8) { i => { let _ = wrong.fetch_add(arena(i.to_u64(), 1), .SeqCst) } }
+            assert wrong.load(.SeqCst) == 0
+            for x in outer { assert x == 7 }
+        }
+    }
+}
+
+test "allocations are counted for each fiber" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let wrong = std.sync.Atomic.new(0u64)
+        run(8) { i => { let _ = wrong.fetch_add(allocs(i.to_u64(), 1), .SeqCst) } }
+        run_on(4, 32) { i => { let _ = wrong.fetch_add(allocs(i.to_u64(), 1), .SeqCst) } }
+        assert wrong.load(.SeqCst) == 0
+    }
+}
+
+/// Allows 150 allocations and makes about 100.
+@budget(max_heap_allocs: 150)
+fn budgeted() -> u64 needs { Fib } {
+    let total = 0u64
+    for i in 0..100 {
+        let s = "a string long enough for the heap, number $i"
+        Fib.yield_now()
+        total = total + s.len()
+    }
+    total
+}
+
+test "a budget covers one fiber, not its neighbours" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let done = std.sync.Atomic.new(0u32)
+        run(8) { _ => if budgeted() > 0 { let _ = done.fetch_add(1, .SeqCst) } }
+        assert done.load(.SeqCst) == 8
+    }
+}

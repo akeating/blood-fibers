@@ -1,0 +1,117 @@
+namespace demo
+
+shareable extern service Os { fn thread() -> u64 = "pthread_self"; }
+
+/// Adds up 0..n, pausing at every step.
+@inline(never)
+fn pausing_count(n: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n {
+        sum = sum + i
+        std.pausing.pausing_point()
+    }
+    sum
+}
+
+/// Builds a string and a Vec it owns across every pause. Returns how many checks were wrong.
+@inline(never)
+fn pausing_owner(n: u64) -> u64 {
+    let text = ""
+    let seen: Vec<u64> = []
+    let wrong: u64 = 0
+    for i in 0..n {
+        text.push("ab")
+        seen.push(i * 7)
+        std.pausing.pausing_point()
+        if text.len() != (i + 1) * 2 { wrong = wrong + 1 }
+        if seen.len() != i + 1 || seen[i] != i * 7 { wrong = wrong + 1 }
+    }
+    wrong
+}
+
+/// Pauses once at the bottom of `depth` nested calls.
+@inline(never)
+fn pausing_deep(depth: u64) -> u64 {
+    if depth == 0 { std.pausing.pausing_point(); return 1 }
+    let below = pausing_deep(depth - 1)
+    below + depth
+}
+
+/// After every pause, checks that this thread's allocation count goes up by exactly its own
+/// allocations. Returns how many times that was wrong.
+@inline(never)
+fn pausing_mover(n: u64) -> u64 {
+    let wrong: u64 = 0
+    let keep: Vec<u64> = [1, 2, 3]
+    for i in 0..n {
+        let before = std.perf.heap_allocs()
+        let v: Vec<u64> = Vec.with_capacity(8 + i)
+        v.push(i)
+        if std.perf.heap_allocs() - before != 1 || v[0] != i { wrong = wrong + 1 }
+        std.pausing.pausing_point()
+        if v[0] != i || keep.len() != 3 { wrong = wrong + 1 }
+    }
+    wrong
+}
+
+/// Runs `body(arg)` to its end. Returns its result and how often it paused.
+fn finish(body: fn(u64) -> u64, arg: u64) -> (u64, u64) {
+    let (r, saved) = std.pausing.start(body, arg)
+    let pauses: u64 = 0
+    while saved != 0 {
+        pauses = pauses + 1
+        let (r2, next) = std.pausing.resume(body, saved)
+        r = r2
+        saved = next
+    }
+    (r, pauses)
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } {
+    let (sum, p1) = finish(pausing_count, 1000)
+    say("loop: $sum (expected 499500), $p1 pauses")
+    let (wrong, p2) = finish(pausing_owner, 1000)
+    say("owned string and Vec: $wrong wrong, $p2 pauses")
+    let (deep, saved) = std.pausing.start(pausing_deep, 1000)
+    let bytes = if saved != 0 { std.pausing.saved_bytes(saved) } else { 0 }
+    let (deep2, _) = std.pausing.resume(pausing_deep, saved)
+    say("1,000 nested calls: $deep2 (expected 500501), $bytes bytes saved, first result $deep")
+
+    let t0 = std.sys.Clock.now()
+    let (_, p3) = finish(pausing_count, 1000000)
+    say("cost: ${(std.sys.Clock.now() - t0) / p3} ns for each pause and resume")
+
+    let t1 = std.sys.Clock.now()
+    let waiting: Vec<u64> = []
+    for _ in 0..100000 { let (_, s) = std.pausing.start(pausing_count, 3); waiting.push(s) }
+    let each = std.pausing.saved_bytes(waiting[0])
+    let total: u64 = 0
+    for s in waiting {
+        let now = s
+        let r: u64 = 0
+        while now != 0 { let (r2, next) = std.pausing.resume(pausing_count, now); r = r2; now = next }
+        total = total + r
+    }
+    say("100,000 paused at once: total $total (expected 300000), $each bytes each, ${(std.sys.Clock.now() - t1) / 1000000} ms")
+
+    provide { Os, std.tasks.PoolTasks } {
+        // Each entry: the saved run, the thread it last ran on, its moves, its result.
+        let runs: Vec<(u64, u64, u64, u64)> = []
+        for _ in 0..200 { let (r, s) = std.pausing.start(pausing_mover, 100); runs.push((s, Os.thread(), 0, r)) }
+        for _ in 0..100 {
+            runs = std.tasks.par_map(runs, { run =>
+                let (s, thread, moves, _) = run
+                let (r, next) = std.pausing.resume(pausing_mover, s)
+                let here = Os.thread()
+                (next, here, if here != thread { moves + 1 } else { moves }, r)
+            })
+        }
+        let moves: u64 = 0
+        let bad: u64 = 0
+        let open: u64 = 0
+        for run in runs { let (s, _, m, r) = run; moves = moves + m; bad = bad + r; if s != 0 { open = open + 1 } }
+        say("resumed on other threads: $bad wrong of 40000 checks, $moves changes of thread, $open unfinished")
+    }
+}

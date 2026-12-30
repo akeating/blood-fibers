@@ -1,0 +1,7 @@
+// expect: it holds a borrow across a pause
+namespace demo
+
+@inline(never)
+fn pausing_f(n: u64) -> u64 {
+    provide { std.mem.Arena } { let v: Vec<u64> = [n, 2, 3]; std.pausing.pausing_point(); v[0] + v.len() }
+}

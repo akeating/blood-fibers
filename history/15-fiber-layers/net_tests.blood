@@ -1,0 +1,203 @@
+namespace fibers
+
+fn open_listener(backlog: i32) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog })?
+}
+
+/// Sends back what arrives until the other side finishes.
+fn echo_net(s: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    while true {
+        let data = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(s, mut data, 65536)? == 0 { return }
+        std.sys.Net.send(s, data.view_of())?
+    }
+}
+
+/// Reads until the other side finishes. Returns how many bytes came, and whether each was `byte`.
+fn read_all(s: std.os.Fd, byte: u8) -> (u64, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let total = 0u64
+    let same = true
+    while true {
+        let data = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(s, mut data, 65536)?
+        if n == 0 { break }
+        for b in data.view_of() { if b != byte { same = false } }
+        total = total + n
+    }
+    (total, same)
+}
+
+/// `n` fibers each accept one connection and echo, and `n` others each send three messages. Returns how
+/// many replies were right.
+fn echo_round(threads: u32, n: u32) -> u64 needs { Fib, std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    let l = open_listener(128)?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    let right = std.sync.Atomic.new<u64>(0)
+    run_on(threads, n * 2) { i =>
+        try {
+            if i < n {
+                let s = std.sys.Net.accept(l)?
+                defer std.sys.Net.close_quiet(move s)
+                echo_net(s)?
+            } else {
+                let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move s)
+                for k in 0..3 {
+                    std.sys.Net.send(s, std.bytes.of_str("message $i $k"))?
+                    let reply = std.bytes.Bytes.new()
+                    while reply.len() < "message $i $k".len() && std.sys.Net.recv_upto(s, mut reply, 100)? > 0 {}
+                    if (std.bytes.to_str(reply.view_of()) ?? "") == "message $i $k" { let _ = right.fetch_add(1, .SeqCst) }
+                }
+                std.sys.Net.shutdown_write(s)?
+            }
+        } catch { std.sys.IoError { .. } => {} }
+    }
+    right.load(.SeqCst)
+}
+
+test "blocking sockets pause the fiber" {
+    provide { std.sys.Host } { provide { Fib, std.tasks.PoolTasks, FiberNet } {
+        assert echo_round(1, 40)? == 120
+        assert echo_round(4, 40)? == 120
+    } }
+}
+
+test "a large transfer between two fibers of one thread" {
+    provide { std.sys.Host } { provide { Fib, std.tasks.PoolTasks, FiberNet } {
+        for way in 0..3 {
+            let l = open_listener(8)?
+            defer std.sys.Net.close_quiet(move l)
+            let port = std.sys.Net.local_port(l)?
+            let good = std.sync.Atomic.new<u64>(0)
+            run(2) { i =>
+                try {
+                    if i == 0 {
+                        let s = std.sys.Net.accept(l)?
+                        defer std.sys.Net.close_quiet(move s)
+                        let (total, same) = read_all(s, 7)?
+                        if same { good.store(total, .SeqCst) }
+                    } else {
+                        let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                        defer std.sys.Net.close_quiet(move s)
+                        let data = Vec.filled<u8>(4000000, 7)
+                        if way == 0 {
+                            std.sys.Net.send(s, data)?
+                        } else if way == 1 {
+                            let at = 0u64
+                            while at < 4000000 {
+                                let half = at + (4000000 - at) / 2
+                                at = at + std.sys.Net.send_vectored2(s, data[at..half], data[half..])?
+                            }
+                        } else {
+                            let bytes = std.bytes.Bytes.from_vec(data.clone())
+                            let at = 0u64
+                            while at < 4000000 { at = at + std.sys.Net.send_from(s, bytes, at)? }
+                        }
+                    }
+                } catch { std.sys.IoError { .. } => {} }
+            }
+            assert good.load(.SeqCst) == 4000000
+        }
+    } }
+}
+
+fn failure(r: Result<u64, std.sys.IoError>) -> str { match r { .Ok(n) => "ok $n", .Err(e) => kind_of(e.kind) } }
+
+fn unused_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = open_listener(1)?
+    defer std.sys.Net.close_quiet(move l)
+    std.sys.Net.local_port(l)?
+}
+
+/// What the network says in cases that do not depend on time.
+fn net_script() -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let log = ""
+    let l = open_listener(8)?
+    defer std.sys.Net.close_quiet(move l)
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?)
+    let a = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move a)
+    let b = std.sys.Net.accept_nonblocking(l)?
+    defer std.sys.Net.close_quiet(move b)
+    let into = std.bytes.Bytes.new()
+    log = "${log}non-blocking, no data: ${failure(try std.sys.Net.recv_upto(b, mut into, 10))}\n"
+    std.sys.Net.send(b, std.bytes.of_str("abc"))?
+    log = "${log}read 2 at most: ${failure(try std.sys.Net.recv_upto(a, mut into, 2))}\n"
+    log = "${log}read the rest: ${failure(try std.sys.Net.recv_upto(a, mut into, 10))}\n"
+    log = "${log}read nothing: ${failure(try std.sys.Net.recv_upto(a, mut into, 0))}\n"
+    log = "${log}send nothing: ${failure(try std.sys.Net.send_vectored2(a, [], []))}\n"
+    std.sys.Net.shutdown_write(b)?
+    log = "${log}end: ${failure(try std.sys.Net.recv_upto(a, mut into, 10))}\n"
+    std.sys.Net.shutdown_write(a)?
+    log = "${log}send after the end: ${failure(try { std.sys.Net.send(a, std.bytes.of_str("x"))?; 0u64 })}\n"
+    // Nothing listens on a port that was just given back.
+    let gone = std.sys.SocketAddr.localhost(unused_port()?)
+    log = "${log}refused: ${failure(try { std.sys.Net.close_quiet(std.sys.Net.connect(gone, .None)?); 0u64 })}\n"
+    let c = std.sys.Net.socket(.V4, .Stream)?
+    defer std.sys.Net.close_quiet(move c)
+    log = "${log}connect_fd: ${failure(try { std.sys.Net.connect_fd(c, addr)?; 0u64 })}\n"
+    let d = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move d)
+    std.sys.Net.send(d, std.bytes.of_str("hello"))?
+    log = "${log}and read: ${failure(try std.sys.Net.recv_upto(c, mut into, 10))}\n"
+    let u = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move u)
+    std.sys.Net.bind(u, std.sys.SocketAddr.localhost(0))?
+    log = "${log}datagram: ${failure(try std.sys.Net.send_to(u, std.sys.SocketAddr.localhost(std.sys.Net.local_port(u)?), std.bytes.of_str("four")))}\n"
+    log = "${log}received: ${failure(try { std.sys.Net.recv_from(u, mut into, 100)?.len })}\n"
+    "${log}all: ${std.bytes.to_str(into.view_of()) ?? ""}"
+}
+
+test "FiberNet answers as std's layer does" {
+    provide { std.sys.Host } {
+        let std_text = net_script()?
+        let ours = std.sync.Mutex.new("")
+        defer { let _ = std.sync.Mutex.into_inner(move ours) }
+        provide { Fib, std.tasks.PoolTasks, FiberNet } {
+            run(1) { _ =>
+                let got = try { net_script()? } catch { std.sys.IoError { kind, .. } => "error ${kind_of(kind)}" }
+                ours.with { mut t => t = got.clone() }
+            }
+            assert ours.with { mut t => t.clone() } == std_text
+            // Outside a fiber too.
+            assert net_script()? == std_text
+        }
+        assert std_text.contains("all: abchellofour")
+    }
+}
+
+/// 12 clients connect to a listener with a short queue, where nobody accepts, and wait at most 200 ms.
+/// Returns how many ran out of time, and how long it all took in ms.
+fn crowd() -> (u64, u64) needs { Fib, std.tasks.Tasks, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let l = open_listener(1)?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    let late = std.sync.Atomic.new<u64>(0)
+    let start = std.sys.Clock.now()
+    run(12) { _ =>
+        try {
+            let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.Some(std.os.Timespec { sec: 0, nsec: 200000000 }))?
+            Fib.sleep_ms(250) // Keeps its place in the queue until the others have given up.
+            std.sys.Net.close_quiet(move s)
+        } catch { std.sys.IoError { kind, .. } => { if kind is std.sys.IoKind.TimedOut { let _ = late.fetch_add(1, .SeqCst) } } }
+    }
+    (late.load(.SeqCst), (std.sys.Clock.now() - start) / 1000000)
+}
+
+test "a connection that is not answered in time" {
+    provide { std.sys.Host } { provide { Fib, std.tasks.PoolTasks, FiberNet } {
+        // macOS resets some of the clients. In about a quarter of the rounds on a busy machine it also reports
+        // all 12 as connected, although the queue has room for one. So try until somebody has to wait.
+        let late = 0u64
+        let ms = 0u64
+        for _ in 0..20 {
+            let (some, took) = crowd()?
+            late = some
+            ms = took
+            if late > 0 { break }
+        }
+        assert late > 0
+        assert ms >= 200 && ms < 1000
+    } }
+}

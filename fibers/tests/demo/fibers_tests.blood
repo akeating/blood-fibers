@@ -1,0 +1,259 @@
+/// `std`'s own `fork`, `join`, channels and locks, run by `FiberTasks` on one thread.
+namespace demo
+
+test "arenas that are open while their tasks wait keep their contents" {
+    provide { std.tasks.FiberTasks } {
+        let (wrong, sum) = waiters(500)
+        assert wrong == 0
+        assert sum == 500 * ROUNDS * (500 * ROUNDS + 1) / 2
+    }
+}
+
+fn half(n: u64) -> u64 fails { Odd } {
+    if n % 2 == 1 { fail Odd { n } }
+    n / 2
+}
+struct Odd { n: u64 }
+
+test "join returns a task's result or its error" {
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let a = fork { half(84)? }
+            let b = fork { half(7)? }
+            let text = fork { "a text that is long enough to be on the heap" }
+            assert std.tasks.Task.join(move b) is .Err(Odd { n: 7 })
+            assert std.tasks.Task.join(move a) is .Ok(42)
+            assert std.tasks.Task.join_ok(move text).len() == 44
+        }
+    }
+}
+
+fn leaf(n: u64) -> u64 needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.millis(1))? } catch { _ => () }
+    n
+}
+fn pair(n: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let a = fork { leaf(n) }
+        let b = fork { leaf(n + 1) }
+        std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+    }
+}
+fn four(n: u64) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let a = fork { pair(n) }
+        let b = fork { pair(n + 2) }
+        std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+    }
+}
+
+test "tasks open scopes and fork tasks of their own" {
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let a = fork { four(1) }
+            let b = fork { four(5) }
+            assert std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) == 36
+        }
+    }
+}
+
+test "a scope keeps to its limit" {
+    provide { std.tasks.FiberTasks } {
+        let running = std.sync.Atomic.new(0u64)
+        let most = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(40, 4, { _ =>
+            let now = running.fetch_add(1, .SeqCst) + 1
+            if now > most.load(.SeqCst) { most.store(now, .SeqCst) }
+            try { std.tasks.sleep(std.time.millis(1))? } catch { _ => () }
+            let _ = running.fetch_sub(1, .SeqCst)
+        })
+        assert most.load(.SeqCst) > 1 && most.load(.SeqCst) <= 5
+    }
+}
+
+test "a lock is held while its task waits" {
+    provide { std.tasks.FiberTasks } {
+        let total = std.sync.Mutex.new(0u64)
+        std.tasks.for_n_unordered(8, 8, { _ =>
+            for _ in 0..20 {
+                total.with { mut t =>
+                    let before = t
+                    try { std.tasks.sleep(std.time.nanos(20000))? } catch { _ => () }
+                    t = before + 1
+                }
+            }
+        })
+        assert std.sync.Mutex.into_inner(move total) == 160
+    }
+}
+
+test "a full channel holds back its sender" {
+    provide { std.tasks.FiberTasks } {
+        let ch: std.sync.Channel<u64> = std.sync.Channel.new(2)
+        scope {
+            let sender = fork {
+                for n in 0u64..10000 { let _ = ch.send(n) }
+                std.sync.Channel.close(ch)
+            }
+            let sum = 0u64
+            loop {
+                match ch.recv_timeout(1000000000) {
+                    .Ok(n) => sum = sum + n,
+                    .Err(_) => break,
+                }
+            }
+            std.tasks.Task.join_ok(move sender)
+            assert sum == 49995000
+        }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "waits with a limit end on time, and others run meanwhile" {
+    provide { std.tasks.FiberTasks, std.sys.Clock.Live } {
+        let empty: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        let turns = std.sync.Atomic.new(0u64)
+        let start = std.sys.Clock.now()
+        std.tasks.for_n_unordered(1000, 1000, { i =>
+            if empty.recv_timeout(20000000 + i * 1000) is .Err(.Timeout) { let _ = turns.fetch_add(1, .SeqCst) }
+        })
+        let ms = (std.sys.Clock.now() - start) / 1000000
+        assert turns.load(.SeqCst) == 1000
+        assert ms >= 20 && ms < 1000
+        std.sync.Channel.release(move empty)
+    }
+}
+
+test "latches, barriers and semaphores pause their task" {
+    provide { std.tasks.FiberTasks } {
+        let all_here = std.sync.Latch.new(50)
+        let meet = std.sync.Barrier.new(50)
+        let few = std.sync.Semaphore.new(3)
+        let leaders = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(50, 50, { _ =>
+            all_here.arrive_and_wait()
+            for _ in 0..5 { if meet.wait() { let _ = leaders.fetch_add(1, .SeqCst) } }
+            few.with_permit(1) { try { std.tasks.sleep(std.time.nanos(50000))? } catch { _ => () } }
+        })
+        assert leaders.load(.SeqCst) == 5
+        assert few.available_permits() == 3
+    }
+}
+
+test "race cancels a task that waits" {
+    provide { std.tasks.FiberTasks } {
+        let never: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        let won = race {
+            try { never.recv()? } catch { _ => 1u64 },
+            { try { std.tasks.sleep(std.time.millis(5))? } catch { _ => () }; 2u64 },
+        }
+        assert won == 2
+        std.sync.Channel.release(move never)
+    }
+}
+
+test "a time limit cancels what runs inside it" {
+    provide { std.tasks.FiberTasks } {
+        let late = try {
+            with_timeout(std.time.millis(5)) { try { std.tasks.sleep(std.time.millis(30000))? } catch { _ => () } }
+            false
+        } catch { std.tasks.Timeout => true }
+        assert late
+    }
+}
+
+struct Large { words: [u64; 200] }
+
+test "a task can capture more than its record holds" {
+    provide { std.tasks.FiberTasks } {
+        let big = Large { words: [7; 200] }
+        scope {
+            let a = fork { let sum = 0u64; for w in big.words { sum = sum + w }; sum }
+            assert std.tasks.Task.join_ok(move a) == 1400
+        }
+    }
+}
+
+fn deep(n: u64) -> u64 { if n == 0 { 0 } else { 1 + deep(n - 1).black_box() } }
+
+test "a task can call 5,000 functions deep" {
+    provide { std.tasks.FiberTasks } {
+        scope { let a = fork { deep(5000) }; assert std.tasks.Task.join_ok(move a) == 5000 }
+    }
+}
+
+test "code that asks for PoolTasks inside a fiber gets fibers" {
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let outer = fork { provide { std.tasks.PoolTasks } { let (wrong, _) = waiters(300); wrong } }
+            assert std.tasks.Task.join_ok(move outer) == 0
+        }
+    }
+}
+
+test "threads of the pool can each run fibers" {
+    provide { std.tasks.PoolTasks } {
+        let wrong = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(8, 8, { _ =>
+            provide { std.tasks.FiberTasks } { let (w, _) = waiters(300); let _ = wrong.fetch_add(w, .SeqCst) }
+        })
+        assert wrong.load(.SeqCst) == 0
+    }
+}
+
+test "stacks are used again" {
+    provide { std.tasks.FiberTasks } {
+        scope {
+            for n in 0u64..20000 {
+                let t = fork { n + 1 }
+                assert std.tasks.Task.join_ok(move t) == n + 1
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 200)
+fn limited(ch: std.sync.Channel<u64>) -> u64 {
+    let got = try { ch.recv()? } catch { _ => 0 }
+    let v: Vec<u64> = [got, got]
+    v.len()
+}
+
+test "a budget counts only its own task" {
+    provide { std.tasks.FiberTasks } {
+        let ch: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        scope {
+            let a = fork { limited(ch) }
+            let b = fork {
+                let kept: Vec<Vec<u64>> = []
+                for n in 0u64..2000 { kept.push([n, n]) }
+                let _ = ch.send(1)
+                kept.len()
+            }
+            assert std.tasks.Task.join_ok(move a) == 2
+            assert std.tasks.Task.join_ok(move b) == 2000
+        }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "strings, lists and maps survive pauses" {
+    provide { std.tasks.FiberTasks } {
+        let wrong = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(100, 100, { i =>
+            let map: Map<u64, str> = Map.new()
+            for n in 0u64..50 {
+                let _ = map.insert(n, "task $i keeps the number $n here")
+                let half = i.to_f64() / 2.0
+                try { std.tasks.sleep(std.time.nanos(10000))? } catch { _ => () }
+                if half * 2.0 != i.to_f64() || (map.get(n) ?? "") != "task $i keeps the number $n here" { let _ = wrong.fetch_add(1, .SeqCst) }
+            }
+        })
+        assert wrong.load(.SeqCst) == 0
+    }
+}
+
+test "an exported function can fork and join" {
+    assert exported_sum(200) == 19900
+    assert exported_sum(200) == 19900
+}

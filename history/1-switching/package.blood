@@ -1,0 +1,8 @@
+Package {
+    name: "fibers"
+    entry: "fibers.main"
+    ffi: Ffi {
+        symbols: ["fib_spawn", "fib_run", "fib_yield", "fib_due", "fib_switches", "fib_slice_us", "fib_report", "fib_result", "fib_finished_us", "blood_fiber_main"]
+        common: Link { c_sources: ["c/fib.c"] }
+    }
+}

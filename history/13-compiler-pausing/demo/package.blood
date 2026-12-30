@@ -1,0 +1,5 @@
+Package {
+    name: "demo"
+    entry: "demo.main"
+    ffi: Ffi { symbols: ["pthread_self"] }
+}

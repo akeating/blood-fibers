@@ -1,0 +1,52 @@
+/// What both chat servers share: the WebSocket handshake and messages. Nothing here waits.
+namespace chat
+
+pub const MAX_MESSAGE: u64 = 4096
+/// How many messages may wait for a client that reads slowly before the server drops it.
+pub const MAX_WAITING: u64 = 256
+
+pub struct Hello { pub room: u64, pub reply: str, pub used: u64 }
+
+fn header(head: str, name: str) -> str {
+    for line in head.split("\r\n") { if line.starts_with(name) { return line[name.len..line.len].trim().clone() } }
+    ""
+}
+
+/// The client's request `GET /ROOM`, once all of it is there. An empty reply means that it asks for something else.
+pub fn hello(rx: [u8]) -> Option<Hello> {
+    let text = std.bytes.to_str(rx) ?? return .None
+    let end = text.find("\r\n\r\n") ?? return .None
+    let head = text[0..end]
+    let accept = http.websocket_accept_key(header(head, "Sec-WebSocket-Key:"))
+    let path = if head.starts_with("GET /") { head[5..(head.find(" HTTP/") ?? 5)] } else { "" }
+    let room: Option<u64> = try { std.num.parse_u64(path)? }
+    let good = accept.len > 0 && room is .Some(_)
+    .Some(Hello {
+        room: room ?? 0,
+        reply: if good { "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n" } else { "" },
+        used: end + 4,
+    })
+}
+
+pub enum Incoming { More, Text { text: std.bytes.Bytes }, Ping { data: std.bytes.Bytes }, Other, End }
+
+/// Takes the next message from `rx`. `End` is a request to close, or anything the server doesn't accept.
+pub fn next(mut rx: std.bytes.Bytes) -> Incoming {
+    match http.ws_decode_frame(rx.view_of(), MAX_MESSAGE) {
+        .Incomplete => .More,
+        .Frame { frame, consumed } => {
+            rx.consume(consumed)
+            if !frame.masked || !frame.fin { return .End }
+            match frame.opcode {
+                http.WS_OPCODE_TEXT => .Text { text: std.bytes.Bytes.from_vec(frame.payload) },
+                http.WS_OPCODE_PING => .Ping { data: std.bytes.Bytes.from_vec(frame.payload) },
+                http.WS_OPCODE_PONG => .Other,
+                _ => .End,
+            }
+        },
+        _ => .End,
+    }
+}
+
+pub fn text_frame(text: [u8]) -> std.bytes.Bytes { http.ws_encode_frame(true, http.WS_OPCODE_TEXT, text, .None) }
+pub fn pong_frame(data: [u8]) -> std.bytes.Bytes { http.ws_encode_frame(true, http.WS_OPCODE_PONG, data, .None) }

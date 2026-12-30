@@ -1,0 +1,25 @@
+namespace long
+
+test "tasks keep everything when they change threads" {
+    provide { std.tasks.FiberTasks, ThreadId } {
+        let (wrong, moves) = moving(40, 60)
+        assert wrong == 0
+        if std.tasks.Tasks.width() > 3 { assert moves > 0 }
+    }
+}
+
+/// Each round ends the scheduler of this thread. Stacks that its tasks took to other threads have to be back before.
+test "a scope can end after its tasks moved" {
+    provide { ThreadId } {
+        let moves = 0u64
+        for _ in 0..200 {
+            provide { std.tasks.FiberTasks } {
+                // Only the threads that the scheduler started take over tasks, and one of those has no other to give to.
+                if std.tasks.Tasks.width() < 3 { return }
+                moves = moves + short_scope()
+            }
+            if moves >= 100 { break }
+        }
+        assert moves > 0
+    }
+}

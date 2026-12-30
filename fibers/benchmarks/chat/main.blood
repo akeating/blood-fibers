@@ -1,0 +1,19 @@
+/// A chat server written three times: `chat RUNNER ROOMS`. RUNNER is `loop` for one event loop, `shared-pool` or
+/// `shared-fibers` for actors that share a few tasks, or `pool` or `fibers` for actors with a task each. Clients open a
+/// WebSocket on `/ROOM`, and get each text that anyone in their room sends.
+namespace chat
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let runner = std.sys.Env.arg(0) ?? "fibers"
+    let rooms = std.num.parse_u64(std.sys.Env.arg(1) ?? "1") ?? 1
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1024 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.eprintln("port ${std.sys.Net.local_port(listener)?}")
+        if runner == "loop" { run_loop(listener, rooms)? }
+        else if runner == "shared-pool" { provide { std.tasks.PoolTasks } { run_shared(listener, rooms)? } }
+        else if runner == "shared-fibers" { provide { std.tasks.FiberTasks } { run_shared(listener, rooms)? } }
+        else if runner == "pool" { provide { std.tasks.PoolTasks } { run_actors(listener, rooms) } }
+        else { provide { std.tasks.FiberTasks } { run_actors(listener, rooms) } }
+    }
+}

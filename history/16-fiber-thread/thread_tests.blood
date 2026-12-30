@@ -1,0 +1,79 @@
+namespace fibers
+
+test "a sink can outlive its channel" {
+    provide { std.Unsafe } { provide { Sys, Call, std.tasks.PoolTasks } { provide { FiberThread } {
+        let refused = std.sync.Atomic.new<u64>(0)
+        for _ in 0..100 {
+            let ch = Channel.new<u64>(1)
+            let a = ch.sink()
+            let b = a.share()
+            Channel.release_with(move ch, drop_number)
+            if a.send(1) is .Some(_) { let _ = refused.fetch_add(1, .SeqCst) }
+            Sink.release(move a)
+            Sink.release(move b)
+        }
+        assert refused.load(.SeqCst) == 100
+    } } }
+}
+
+/// Sums 1 / k from `k` down to 1 through nested calls that pause, with the numbers in use across each pause.
+fn nested(k: u64) -> f64 needs { Fib } {
+    if k == 0 { return 0.0 }
+    let part = 1.0 / k.to_f64()
+    if k % 16 == 0 { Fib.sleep_ms(1) } else { Fib.yield_now() }
+    let rest = nested(k - 1)
+    Fib.yield_now()
+    part + rest
+}
+
+fn plain(k: u64) -> f64 { if k == 0 { 0.0 } else { let part = 1.0 / k.to_f64(); part + plain(k - 1) } }
+
+/// The number of wrong results of `n` fibers with numbers, strings, a map and nested calls.
+fn mixed(n: u32) -> u64 needs { Fib, std.tasks.Tasks } {
+    let wrong = std.sync.Atomic.new<u64>(n.to_u64())
+    run(n) { i =>
+        let id = i.to_u64()
+        let a = id.to_f64() + 0.25
+        let words: Vec<str> = []
+        let seen: Map<str, u64> = Map.new<str, u64>()
+        for step in 0u64..200 {
+            a = a * 1.0001 + 1.5
+            let word = "word $step of fiber $id, long enough for the heap"
+            Fib.yield_now()
+            seen.insert(word.clone(), step + id)
+            words.push(move word)
+        }
+        let c = id.to_f64() + 0.25
+        let good = nested(100 + id) == plain(100 + id)
+        for step in 0u64..200 {
+            c = c * 1.0001 + 1.5
+            let word = "word $step of fiber $id, long enough for the heap"
+            if words[step] != word || (seen.get(word) ?? 999999) != step + id { good = false }
+        }
+        if good && a == c { let _ = wrong.fetch_sub(1, .SeqCst) }
+    }
+    wrong.load(.SeqCst)
+}
+
+test "fibers keep their numbers, strings and calls" {
+    provide { std.Unsafe } { provide { Sys, Call, std.tasks.PoolTasks } { provide { FiberThread } { assert mixed(100) == 0 } } }
+}
+
+test "two fiber threads run at the same time" {
+    provide { std.Unsafe } { provide { Sys, Call, std.tasks.PoolTasks } { provide { FiberThread } {
+        scope {
+            let a = fork { mixed(60) }
+            let b = fork { mixed(70) }
+            assert std.tasks.Task.join_ok(move a) == 0
+            assert std.tasks.Task.join_ok(move b) == 0
+        }
+    } } }
+}
+
+test "a run inside a fiber" {
+    provide { std.Unsafe } { provide { Sys, Call, std.tasks.PoolTasks } { provide { FiberThread } {
+        let sum = std.sync.Atomic.new<u64>(0)
+        run(3) { _ => { run(4) { i => { Fib.sleep_ms(1); let _ = sum.fetch_add(i.to_u64(), .SeqCst) } }; Fib.yield_now() } }
+        assert sum.load(.SeqCst) == 18
+    } } }
+}

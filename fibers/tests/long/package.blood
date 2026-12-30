@@ -1,0 +1,5 @@
+Package {
+    name: "long"
+    entry: "long.main"
+    ffi: Ffi { symbols: ["pthread_self"] }
+}

@@ -1,0 +1,81 @@
+/// TCP sockets that pause the fiber, not the thread. They reach only this machine (127.0.0.1).
+namespace fibers
+
+priv const WOULD_BLOCK: i32 = 35
+
+/// The `Errno` code of a `_within` call that ran out of time.
+pub const TIMED_OUT: i32 = 60
+
+/// Accepts connections. Any number of fibers can call `accept` on one listener.
+pub linear struct Listener { priv fd: i32, priv stopped: std.sync.Atomic<bool> }
+
+/// One connection. A fiber can read from it while another writes to it.
+pub linear struct Socket { priv fd: i32 }
+
+/// Listens on `port`, or on a free port that the system picks if `port` is 0.
+pub fn Listener.open(port: u16) -> Listener needs { Fib } fails { std.os.Errno } {
+    Listener { fd: Fib.listen(port)?, stopped: std.sync.Atomic.new(false) }
+}
+
+pub fn Listener.port(l: Listener) -> u16 needs { Fib } fails { std.os.Errno } { Fib.port(l.fd)?.to_u16() }
+
+/// Waits for the next connection. None once the listener has been stopped.
+pub fn Listener.accept(l: Listener) -> Option<Socket> needs { Fib } fails { std.os.Errno } {
+    loop {
+        // Read first, so that a `stop` on another thread after the check below still ends the wait.
+        let version = Fib.accept_version(l.fd)
+        if l.stopped.load(.SeqCst) { return .None }
+        let fd = try { Fib.accept(l.fd, version)? } catch { std.os.Errno { code } => {
+            if code != WOULD_BLOCK { fail std.os.Errno { code } }
+            continue
+        } }
+        return .Some(Socket { fd })
+    }
+}
+
+/// Makes every waiting and later `accept` return None, on all of the run's threads.
+pub fn Listener.stop(l: Listener) needs { Fib } {
+    l.stopped.store(true, .SeqCst)
+    Fib.stop_accepting(l.fd)
+}
+
+pub fn Listener.release(move l: Listener) needs { Fib } {
+    let Listener { fd, .. } = move l
+    Fib.close(fd)
+}
+
+pub fn Socket.connect(port: u16) -> Socket needs { Fib } fails { std.os.Errno } { Socket { fd: Fib.connect(port)? } }
+
+/// Reads what has arrived, up to the length of `into`. Returns 0 once the other side has finished.
+pub fn Socket.read(s: Socket, mut into: [u8]) -> u64 needs { Fib } fails { std.os.Errno } {
+    Fib.read(s.fd, mut into, NEVER)?.to_u64()
+}
+
+/// Like `read`, but fails with `TIMED_OUT` if nothing arrives within `ms` milliseconds.
+pub fn Socket.read_within(s: Socket, mut into: [u8], ms: u64) -> u64 needs { Fib } fails { std.os.Errno } {
+    Fib.read(s.fd, mut into, Fib.deadline(ms))?.to_u64()
+}
+
+/// Writes all of `data`, pausing whenever the other side falls behind.
+pub fn Socket.write(s: Socket, data: [u8]) needs { Fib } fails { std.os.Errno } { let _ = Fib.write(s.fd, data, NEVER)? }
+
+/// Like `write`, but fails with `TIMED_OUT` unless all of `data` is written within `ms` milliseconds.
+/// Part of it may have been sent.
+pub fn Socket.write_within(s: Socket, data: [u8], ms: u64) needs { Fib } fails { std.os.Errno } {
+    let _ = Fib.write(s.fd, data, Fib.deadline(ms))?
+}
+
+/// Tells the other side that no more data will come. Reading still works.
+pub fn Socket.end_writing(s: Socket) needs { Fib } fails { std.os.Errno } { let _ = Fib.end_writing(s.fd)? }
+
+pub fn Socket.release(move s: Socket) needs { Fib } {
+    let Socket { fd } = move s
+    Fib.close(fd)
+}
+
+/// Closes the connection at once and drops data that has not been sent. The other side gets an error.
+/// It also frees the port number, which macOS otherwise keeps for about 30 seconds.
+pub fn Socket.abort(move s: Socket) needs { Fib } {
+    let Socket { fd } = move s
+    Fib.abort(fd)
+}

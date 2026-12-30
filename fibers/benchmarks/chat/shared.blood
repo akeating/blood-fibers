@@ -1,0 +1,246 @@
+/// The chat server with actors that share tasks. Each room and each client is an actor, and holds no task while nothing
+/// happens. One task watches all sockets and tells a client's actor when its socket is ready. Nothing else waits, so a
+/// few tasks carry any number of clients.
+namespace chat
+
+const MAX_CLIENTS: u64 = 20000
+const TASKS: u64 = 24
+const DOOR: u64 = 4294967295
+const BELL: u64 = 4294967294
+
+struct Talk { rx: std.bytes.Bytes, tx: std.bytes.Bytes, room: Option<u64>, ended: bool }
+
+enum Part { Room { members: Vec<u64> }, Client { talk: Option<Talk> } }
+
+enum Note {
+    // To a client: from the task that watches the sockets,
+    Open,
+    Ready,
+    // and from its room. `Gone` is the last one.
+    Frame { data: std.bytes.Bytes },
+    Gone,
+    // To a room.
+    Join { who: u64 },
+    Say { text: std.bytes.Bytes },
+    Leave { who: u64 },
+}
+
+/// The actors 0 to `rooms` are rooms. The client with socket `k` is actor `rooms + k`.
+struct Hall {
+    rooms: u64,
+    sockets: view [std.sync.Mutex<Option<std.os.Fd>>],
+    ended: view std.sync.Channel<u64>,
+    bell: view std.sys.Waker,
+}
+
+enum Got { Data { bytes: std.bytes.Bytes }, Nothing, End }
+
+fn receive(h: Hall, k: u64) -> Got needs { std.sys.Net } {
+    h.sockets[k].with { mut s => match s {
+        .Some(fd) => {
+            let rx = std.bytes.Bytes.new()
+            try { if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { .End } else { .Data { bytes: rx } } } catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Nothing } else { .End }
+            }
+        },
+        .None => .End,
+    } }
+}
+
+/// Sends as much of `tx` as the socket takes now. Returns how much, or nothing if the connection failed.
+fn transmit(h: Hall, k: u64, tx: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    h.sockets[k].with { mut s => match s {
+        .Some(fd) => {
+            let sent = 0u64
+            let good = true
+            while good && sent < tx.len() {
+                let n: u64 = try { std.sys.Net.send_from(fd, tx, sent)? } catch {
+                    std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { good = false }; break }
+                }
+                sent = sent + n
+            }
+            if good { .Some(sent) } else { .None }
+        },
+        .None => .None,
+    } }
+}
+
+/// The room answers `Leave` with `Gone`, which comes after all that it had sent before.
+fn hang_up(a: act.Actors<Part, Note, ()>, h: Hall, who: u64, mut t: Talk) {
+    if t.ended { return }
+    t.ended = true
+    match t.room { .Some(r) => act.send(a, r, .Leave { who }), .None => act.send(a, who, .Gone) }
+}
+
+fn send_rest(a: act.Actors<Part, Note, ()>, h: Hall, who: u64, mut t: Talk) needs { std.sys.Net } {
+    if t.ended || t.tx.len() == 0 { return }
+    match transmit(h, who - h.rooms, t.tx) {
+        .Some(n) => {
+            t.tx.consume(n)
+            if t.tx.len() == 0 { t.tx = std.bytes.Bytes.new() }
+            if t.tx.len() > MAX_UNSENT { hang_up(a, h, who, mut t) }
+        },
+        .None => hang_up(a, h, who, mut t),
+    }
+}
+
+/// Handles all that the client has sent. The poller tells about new data once, so this reads until nothing is left.
+fn read_all(a: act.Actors<Part, Note, ()>, h: Hall, who: u64, mut t: Talk) needs { std.sys.Net } {
+    while !t.ended {
+        match receive(h, who - h.rooms) {
+            .Data { bytes } => { t.rx.push_bytes(bytes.view_of()); understand(a, h, who, mut t) },
+            .Nothing => break,
+            .End => hang_up(a, h, who, mut t),
+        }
+    }
+    if t.rx.len() == 0 { t.rx = std.bytes.Bytes.new() }
+}
+
+fn understand(a: act.Actors<Part, Note, ()>, h: Hall, who: u64, mut t: Talk) {
+    if t.room is .None {
+        let got = hello(t.rx.view_of()) ?? { if t.rx.len() >= 8192 { hang_up(a, h, who, mut t) }; return }
+        if got.reply.len == 0 { hang_up(a, h, who, mut t); return }
+        let room = got.room % h.rooms
+        t.rx.consume(got.used)
+        t.tx.push_bytes(std.bytes.of_str(got.reply))
+        t.room = .Some(room)
+        act.send(a, room, .Join { who })
+    }
+    let room = t.room ?? return
+    while !t.ended {
+        match next(mut t.rx) {
+            .More => return,
+            .Text { text } => act.send(a, room, .Say { text }),
+            .Ping { data } => t.tx.push_bytes(pong_frame(data.view_of()).view_of()),
+            .Other => (),
+            .End => hang_up(a, h, who, mut t),
+        }
+    }
+}
+
+fn on_client(a: act.Actors<Part, Note, ()>, h: Hall, who: u64, mut talk: Option<Talk>, move note: Note) needs { std.sys.Net } {
+    if note is .Open { talk = .Some(Talk { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), room: .None, ended: false }) }
+    if note is .Gone {
+        talk = .None
+        let _ = std.sync.Channel.try_send(h.ended, who - h.rooms)
+        std.sys.Waker.wake(h.bell)
+        return
+    }
+    let t = std.mem.replace(mut talk, .None) ?? return
+    match move note {
+        .Open => read_all(a, h, who, mut t),
+        .Ready => read_all(a, h, who, mut t),
+        .Frame { data } => t.tx.push_bytes(data.view_of()),
+        _ => (),
+    }
+    send_rest(a, h, who, mut t)
+    talk = .Some(move t)
+}
+
+fn on_room(a: act.Actors<Part, Note, ()>, mut members: Vec<u64>, move note: Note) {
+    match move note {
+        .Join { who } => members.push(who),
+        .Say { text } => {
+            let frame = text_frame(text.view_of())
+            for m in members { act.send(a, m, .Frame { data: frame.clone() }) }
+        },
+        .Leave { who } => {
+            let k = 0u64
+            while k < members.len() && members[k] != who { k = k + 1 }
+            let _ = std.Vec.try_remove(mut members, k)
+            act.send(a, who, .Gone)
+        },
+        _ => (),
+    }
+}
+
+/// Accepts clients, passes on which sockets are ready, and closes those of clients that have left.
+fn watch(a: act.Actors<Part, Note, ()>, h: Hall, listener: std.os.Fd, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let free: Vec<u64> = []
+    for k in 0..MAX_CLIENTS { free.push(MAX_CLIENTS - 1 - k) }
+    let both = readable().with(.Writable).with(.Edge)
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        std.sys.Poll.wait(mut p, mut events, .None)?
+        for e in events {
+            if e.token.raw == DOOR {
+                while true {
+                    let s: Option<std.os.Fd> = try { std.sys.Net.accept_nonblocking(listener)? }
+                    match move s {
+                        .Some(fd) => {
+                            let k = std.Vec.try_pop(mut free) ?? NOWHERE
+                            if k == NOWHERE { std.sys.Net.close_quiet(move fd); continue }
+                            let watched: Option<()> = try { std.sys.Poll.register_fd(mut p, std.os.Fd.borrow(fd), std.sys.Token { raw: k }, both)? }
+                            if watched is .None { std.sys.Net.close_quiet(move fd); free.push(k); continue }
+                            match swap_at(h.sockets, k, .Some(move fd)) { .Some(old) => std.sys.Net.close_quiet(move old), .None => () }
+                            act.send(a, h.rooms + k, .Open)
+                        },
+                        .None => break,
+                    }
+                }
+            } else if e.token.raw != BELL { act.send(a, h.rooms + e.token.raw, .Ready) }
+        }
+        while true {
+            match std.sync.Channel.try_recv(h.ended) {
+                .Ok(k) => {
+                    match swap_at(h.sockets, k, .None) {
+                        .Some(fd) => {
+                            let _: Option<()> = try { std.sys.Poll.deregister_fd(mut p, std.os.Fd.borrow(fd))? }
+                            std.sys.Net.close_quiet(move fd)
+                        },
+                        .None => (),
+                    }
+                    free.push(k)
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Puts `new` in the place and returns what was there.
+fn swap<T: ?Discard + std.Portable + std.Storable>(place: std.sync.Mutex<Option<T>>, move new: Option<T>) -> Option<T> {
+    let parcel = std.sync.Mutex.new(move new)
+    place.with { mut s => parcel.with { mut x => std.mem.swap(mut s, mut x) } }
+    std.sync.Mutex.into_inner(move parcel)
+}
+
+fn swap_at(places: [std.sync.Mutex<Option<std.os.Fd>>], k: u64, move new: Option<std.os.Fd>) -> Option<std.os.Fd> { swap(places[k], move new) }
+
+fn watch_quietly(a: act.Actors<Part, Note, ()>, h: Hall, listener: std.os.Fd, place: std.sync.Mutex<Option<std.sys.Poller>>) needs { std.sys.Net, std.sys.Poll } {
+    match swap(place, .None) {
+        .Some(q) => {
+            let p = move q
+            try { watch(a, h, listener, mut p)? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () }
+        },
+        .None => (),
+    }
+}
+
+fn run_shared(listener: std.os.Fd, rooms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register_fd(mut p, std.os.Fd.borrow(listener), std.sys.Token { raw: DOOR }, readable())?
+    let bell = std.sys.Poller.waker(mut p, std.sys.Token { raw: BELL })?
+    let sockets: Vec<std.sync.Mutex<Option<std.os.Fd>>> = []
+    for _ in 0..MAX_CLIENTS { sockets.push(std.sync.Mutex.new(Option<std.os.Fd>.None)) }
+    let ended = std.sync.Channel.unbounded<u64>()
+    let poller = std.sync.Mutex.new(Option<std.sys.Poller>.Some(move p))
+    let house = act.new<Part, Note, ()>(rooms + MAX_CLIENTS, TASKS, { i => if i < rooms { .Room { members: [] } } else { .Client { talk: .None } } })
+    let _ = act.run(house, TASKS, { a, me, mut part, move note => {
+        let h = Hall { rooms, sockets: sockets.view_of(), ended, bell }
+        match std.mem.replace(mut part, .Client { talk: .None }) {
+            .Room { members } => { let all = members; on_room(a, mut all, move note); part = .Room { members: move all } },
+            .Client { talk } => { let t = talk; on_client(a, h, me.who, mut t, move note); part = .Client { talk: move t } },
+        }
+    } }, { a, _ => {
+        let h = Hall { rooms, sockets: sockets.view_of(), ended, bell }
+        watch_quietly(a, h, listener, poller)
+    } })
+    act.end(move house, { _, move _ => () })
+    let _ = std.sync.Mutex.into_inner(move poller)
+    std.sys.Waker.release(move bell)
+    std.sync.Channel.release(move ended)
+    for m in move sockets { match std.sync.Mutex.into_inner(move m) { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () } }
+}

@@ -1,0 +1,50 @@
+/// The same code on `FiberTasks` and `PoolTasks`, timed.
+namespace demo
+
+/// `n` messages to another task and back.
+pub fn round_trips(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let there: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let back: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let last = scope {
+        let other = fork {
+            loop {
+                let got = try { there.recv()? } catch { _ => break }
+                let _ = back.send(got + 1)
+            }
+        }
+        let got = 0u64
+        for _ in 0u64..n {
+            let _ = there.send(got)
+            got = try { back.recv()? } catch { _ => 0 }
+        }
+        std.sync.Channel.close(there)
+        std.tasks.Task.join_ok(move other)
+        got
+    }
+    std.sync.Channel.release(move there)
+    std.sync.Channel.release(move back)
+    last
+}
+
+/// `n` tasks, one after another.
+pub fn forks(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let sum = 0u64
+    scope { for i in 0u64..n { let t = fork { i }; sum = sum + std.tasks.Task.join_ok(move t) } }
+    sum
+}
+
+/// `n` tasks that sleep for 100 ms at the same time.
+pub fn sleepers(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let done = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0u64..n {
+            tasks.push(fork {
+                try { std.tasks.sleep(std.time.millis(100))? } catch { _ => () }
+                let _ = done.fetch_add(1, .SeqCst)
+            })
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    done.load(.SeqCst)
+}

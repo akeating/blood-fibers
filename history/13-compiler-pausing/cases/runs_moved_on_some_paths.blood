@@ -1,0 +1,13 @@
+// expect: result 5
+namespace demo
+
+@inline(never)
+fn eat(move _s: str) {}
+@inline(never)
+fn pausing_f(n: u64) -> u64 {
+    let s = ""
+    for _ in 0..n { s.push("ab") }
+    if n > 3 { eat(move s) }
+    std.pausing.pausing_point()
+    n
+}

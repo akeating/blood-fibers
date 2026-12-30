@@ -1,0 +1,6 @@
+// expect: result 6020
+namespace demo
+
+fn pausing_g(n: u64) -> u64 { let a = n * 3; std.pausing.pausing_point(); a + n }
+@inline(never)
+fn pausing_f(n: u64) -> u64 { let a = n + 1; pausing_g(n) + a * 1000 }

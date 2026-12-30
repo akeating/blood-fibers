@@ -1,0 +1,7 @@
+
+pub fn main() needs { std.sys.Stdio } {
+    let f: fn(u64) -> u64 = pausing_f
+    let (r, saved) = std.pausing.start(f, 5)
+    while saved != 0 { let (r2, next) = std.pausing.resume(f, saved); r = r2; saved = next }
+    std.sys.Stdio.eprintln("result $r")
+}

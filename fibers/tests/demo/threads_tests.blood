@@ -1,0 +1,155 @@
+/// What several threads add. `BLOOD_THREADS=1` runs the same tests on one.
+namespace demo
+
+test "tasks start tasks that start tasks" {
+    provide { std.tasks.FiberTasks } { for _ in 0..20 { assert tree(8) == 2048 } }
+}
+
+test "tasks on different threads exchange messages" {
+    provide { std.tasks.FiberTasks } { for _ in 0..5 { assert pairs_of(24, 400) == 24 } }
+}
+
+test "one lock for tasks on all threads" {
+    provide { std.tasks.FiberTasks } {
+        let total = std.sync.Mutex.new(0u64)
+        std.tasks.for_n_unordered(200, 200, { i =>
+            for k in 0u64..100 {
+                total.with { mut t =>
+                    let before = t
+                    if (i + k) % 25 == 0 { try { std.tasks.sleep(std.time.nanos(1000))? } catch { _ => () } }
+                    t = before + 1
+                }
+            }
+        })
+        assert std.sync.Mutex.into_inner(move total) == 20000
+    }
+}
+
+test "a small channel between many senders and receivers" {
+    provide { std.tasks.FiberTasks } {
+        let ch: std.sync.Channel<u64> = std.sync.Channel.new(3)
+        let sum = std.sync.Atomic.new(0u64)
+        let left = std.sync.Atomic.new(40u64)
+        std.tasks.for_n_unordered(80, 80, { i =>
+            if i < 40 {
+                for n in 0u64..500 { let _ = ch.send(i * 500 + n) }
+                if left.fetch_sub(1, .SeqCst) == 1 { std.sync.Channel.close(ch) }
+            } else {
+                loop { let got = try { ch.recv()? } catch { _ => break }; let _ = sum.fetch_add(got, .SeqCst) }
+            }
+        })
+        assert sum.load(.SeqCst) == 199990000
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "arenas stay apart while tasks on all threads wait" {
+    provide { std.tasks.FiberTasks } {
+        for _ in 0..10 { let (wrong, sum) = waiters(500); assert wrong == 0; assert sum == 1125750 }
+    }
+}
+
+test "a limit that ends as the message arrives loses neither" {
+    provide { std.tasks.FiberTasks } {
+        let ch: std.sync.Channel<u64> = std.sync.Channel.new(1000000)
+        let got = std.sync.Atomic.new(0u64)
+        let late = std.sync.Atomic.new(0u64)
+        std.tasks.for_n_unordered(64, 64, { i =>
+            if i < 32 {
+                for _ in 0u64..300 {
+                    try { std.tasks.sleep(std.time.nanos(20000))? } catch { _ => () }
+                    let _ = ch.send(1)
+                }
+            } else {
+                let mine = 0u64
+                while mine < 300 {
+                    if ch.recv_timeout(20000) is .Ok(_) { mine = mine + 1; let _ = got.fetch_add(1, .SeqCst) }
+                    else { let _ = late.fetch_add(1, .SeqCst) }
+                }
+            }
+        })
+        assert got.load(.SeqCst) == 9600
+        assert late.load(.SeqCst) > 0
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "many scopes one after another" {
+    let sum = 0u64
+    for i in 0u64..2000 {
+        provide { std.tasks.FiberTasks } {
+            scope {
+                let a = fork { i }
+                let b = fork { try { std.tasks.sleep(std.time.nanos(100))? } catch { _ => () }; 1u64 }
+                sum = sum + std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+            }
+        }
+    }
+    assert sum == 2001000
+}
+
+test "a task of the pool and a fiber wake each other" {
+    let there: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let back: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let last = std.sync.Atomic.new(0u64)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.for_n_unordered(2, 2, { i =>
+            if i == 0 {
+                provide { std.tasks.FiberTasks } {
+                    std.tasks.for_n_unordered(2, 2, { _ =>
+                        loop { let n = try { there.recv()? } catch { _ => break }; let _ = back.send(n + 1) }
+                    })
+                }
+            } else {
+                for n in 0u64..500 { let _ = there.send(n); last.store(try { back.recv()? } catch { _ => 0 }, .SeqCst) }
+                std.sync.Channel.close(there)
+            }
+        })
+    }
+    assert last.load(.SeqCst) == 500
+    std.sync.Channel.release(move there)
+    std.sync.Channel.release(move back)
+}
+
+test "calculations run at the same time" {
+    provide { std.tasks.FiberTasks, std.sys.Clock.Live } {
+        let width = std.tasks.Tasks.width()
+        let one = std.sys.Clock.now()
+        assert calculations(1) == 1
+        let all = std.sys.Clock.now()
+        assert calculations(8) == 8
+        let ms = std.sys.Clock.now() - all
+        // Eight take less than five times as long as one, where there are enough threads.
+        assert width < 4 || ms < (all - one) * 5
+    }
+}
+
+test "the first of two tasks starts while the code that forked them calculates" {
+    provide { std.tasks.FiberTasks } {
+        let started = std.sync.Atomic.new(0u64)
+        scope {
+            let t = fork { started.store(1, .SeqCst) }
+            let turns = 0u64
+            while started.load(.SeqCst) == 0 && turns < 1000 { let _ = calculate(100).black_box(); turns = turns + 1 }
+            assert started.load(.SeqCst) == 1 || std.tasks.Tasks.width() == 1
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+test "a program that starts as many tasks as the layer allows can start far more than 64" {
+    provide { std.tasks.FiberTasks } {
+        // `http` gives its workers three quarters of this limit.
+        assert std.tasks.Tasks.carrier_limit() >= 10000
+        let gate = std.sync.Channel.new<u64>(1)
+        let sum = 0u64
+        scope {
+            let all: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+            for _ in 0..500u64 { all.push(fork { let n: Option<u64> = try gate.recv(); n ?? 0 }) }
+            for _ in 0..500u64 { gate.send(1) }
+            for t in move all { sum = sum + std.tasks.Task.join_ok(move t) }
+        }
+        assert sum == 500
+        gate.close_drain({ move _n => () })
+    }
+}

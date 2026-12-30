@@ -1,0 +1,141 @@
+namespace long
+
+/// What `all_loops(n, 7)` returns for each of `SIZES`, from the installed compiler, which adds no checks.
+const WANT: [u64; 14] = [
+    9868916026275708531, 17634825159288242604, 9083325461093865256, 2617976542541903252,
+    8241736878654033750, 10995330685021313726, 18400128787485174160, 10356845988308319506,
+    3487955616007499868, 3150769029132764265, 16918563428956392272, 12366214972253628531,
+    10363142777191309118, 14380235114455698861,
+]
+
+/// Repeats the loops until `ms` have passed, with an arena open, and counts results that differ from `want`.
+fn repeat(n: u64, want: u64, ms: u64) -> u64 needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1000000
+    let wrong = 0u64
+    while std.sys.Clock.now() < end {
+        provide { std.mem.Arena } {
+            let kept = std.slice.new(64, n)
+            if all_loops(n, 7) != want { wrong += 1 }
+            for x in kept { if x != n { wrong += 1 } }
+        }
+    }
+    wrong
+}
+
+/// It provides a clock because Blood counts the steps of a test that uses no service, and such code gets no checks.
+test "loops give the same results with and without checks" {
+    provide { std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        for i in 0..14u64 { assert all_loops(SIZES[i], 7) == WANT[i] }
+        assert std.sys.Clock.now() > start
+    }
+}
+
+test "loops that take turns give the results they give alone" {
+    provide { std.sys.Clock.Live } {
+        provide { std.tasks.FiberTasks } {
+            scope {
+                let all = [fork { repeat(SIZES[i % 14], WANT[i % 14], 150) } for i in 0..28u64]
+                for t in move all { assert std.tasks.Task.join_ok(move t) == 0 }
+            }
+        }
+    }
+}
+
+/// Loops until `flag` is not 0. It never waits.
+fn watch(flag: std.sync.Atomic<u64>) -> u64 { let n = 0u64; while flag.load(.Acquire) == 0 { n += 1 }; n }
+
+test "a loop that watches a value lets the task that changes it run" {
+    provide { std.tasks.FiberTasks } {
+        let flag = std.sync.Atomic.new(0u64)
+        scope {
+            let all = [fork { watch(flag) } for _ in 0..30u64]
+            // It sleeps first, so that the others have started. `join` would start it at once.
+            let last = fork { let _ = try { std.tasks.sleep(std.time.millis(20))? } catch { _ => () }; flag.store(1, .Release) }
+            std.tasks.Task.join_ok(move last)
+            for t in move all { let _ = std.tasks.Task.join_ok(move t) }
+        }
+    }
+}
+
+fn count_until(end: u64) -> u64 { let n = 0u64; while std.perf.now_ns() < end { for i in 0..5000u64 { n += (i + n).black_box() % 2 } }; n + 1 }
+
+test "tasks that never wait share a thread" {
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let end = std.perf.now_ns() + 400000000
+            let all = [fork { count_until(end) } for _ in 0..12u64]
+            for t in move all { assert std.tasks.Task.join_ok(move t) > 1000 }
+        }
+    }
+}
+
+fn fib_of(n: u64) -> u64 { if n < 2 { n } else { fib_of(n - 1) + fib_of(n - 2) } }
+
+test "a sleep ends while functions that call themselves run" {
+    provide { std.tasks.FiberTasks } {
+        let done = std.sync.Atomic.new(0u64)
+        scope {
+            let all = [fork { let r = fib_of(37u64.black_box()); let _ = done.fetch_add(1, .AcqRel); r } for _ in 0..30u64]
+            let nap = fork { let _ = try { std.tasks.sleep(std.time.millis(1))? } catch { _ => () }; done.load(.Acquire) }
+            assert std.tasks.Task.join_ok(move nap) == 0
+            for t in move all { assert std.tasks.Task.join_ok(move t) == 24157817 }
+        }
+    }
+}
+
+test "a lock held through a long loop still keeps others out" {
+    provide { std.tasks.FiberTasks } {
+        let m = std.sync.Mutex.new(0u64)
+        let met = std.sync.Atomic.new(0u64)
+        scope {
+            let all = [fork {
+                for _ in 0..20u64 { m.with { n => let was = n; let _ = met.fetch_add(1, .AcqRel); let x = 0u64; for i in 0..200000u64 { x += (i + x).black_box() % 3 }; let _ = x.black_box(); n = was + 1 } }
+            } for _ in 0..24u64]
+            for t in move all { std.tasks.Task.join_ok(move t) }
+        }
+        assert std.sync.Mutex.into_inner(move m) == 480
+    }
+}
+
+fn keep_asking(there: std.sync.Channel<u64>, back: std.sync.Channel<u64>, done: std.sync.Atomic<u64>) -> u64 {
+    let n = 0u64
+    while done.load(.Acquire) == 0 { let _ = there.send(n); let _ = back.recv() ?? break; n += 1 }
+    there.close()
+    n
+}
+fn keep_answering(there: std.sync.Channel<u64>, back: std.sync.Channel<u64>) { loop { let n = there.recv() ?? break; let _ = back.send(n) } }
+
+test "a long loop goes on beside tasks that always have work" {
+    provide { std.tasks.FiberTasks } {
+        let there = std.sync.Channel.new<u64>(1)
+        let back = std.sync.Channel.new<u64>(1)
+        let done = std.sync.Atomic.new(0u64)
+        scope {
+            let long = fork { let r = fib_of(34u64.black_box()); done.store(1, .Release); r }
+            // Both of these can always go on, one after the other, until the long task is done.
+            let a = fork { keep_asking(there, back, done) }
+            let b = fork { keep_answering(there, back) }
+            assert std.tasks.Task.join_ok(move a) > 0
+            std.tasks.Task.join_ok(move b)
+            assert std.tasks.Task.join_ok(move long) == 5702887
+        }
+        std.sync.Channel.release(move there)
+        std.sync.Channel.release(move back)
+    }
+}
+
+test "loops take turns again after all threads slept" {
+    provide { std.tasks.FiberTasks } {
+        for _ in 0..3u64 {
+            let flag = std.sync.Atomic.new(0u64)
+            scope {
+                let _ = try { std.tasks.sleep(std.time.millis(120))? } catch { _ => () }
+                let all = [fork { watch(flag) } for _ in 0..16u64]
+                let last = fork { let _ = try { std.tasks.sleep(std.time.millis(5))? } catch { _ => () }; flag.store(1, .Release) }
+                std.tasks.Task.join_ok(move last)
+                for t in move all { let _ = std.tasks.Task.join_ok(move t) }
+            }
+        }
+    }
+}

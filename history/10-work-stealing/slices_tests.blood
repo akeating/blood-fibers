@@ -1,0 +1,59 @@
+namespace fibers
+
+/// Does `blocks` blocks of arithmetic, offering to pause after each. Always true.
+fn grind(blocks: u64) -> bool needs { Fib } {
+    let x = 0.5f64
+    for _ in 0..blocks {
+        for i in 0..256 { x = std.f64.sin(x + i.to_f64()) }
+        Fib.pause_if_due()
+    }
+    x < 2.0
+}
+
+test "a short fiber finishes before long ones that started first" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let order = std.sync.Channel.new<u32>(0)
+        run(4) { i => if i == 3 || grind(30000) { let _ = order.try_send(i) } }
+        assert take(order) == Option.Some(3)
+        std.sync.Channel.release(move order)
+    }
+}
+
+test "long fibers and one that always yields all finish" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let left = std.sync.Atomic.new(2u32)
+        let turns = std.sync.Atomic.new(0u64)
+        run(3) { i =>
+            if i == 0 { while left.load(.SeqCst) > 0 { let _ = turns.fetch_add(1, .SeqCst); Fib.yield_now() } }
+            else if grind(20000) { let _ = left.fetch_sub(1, .SeqCst) }
+        }
+        assert turns.load(.SeqCst) > 100
+    }
+}
+
+test "a client gets its replies while other fibers calculate" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let finished = std.sync.Atomic.new(0u32)
+        let finished_at_reply = std.sync.Atomic.new(99u32)
+        let good = std.sync.Atomic.new(0u32)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            run(6) { i =>
+                if i < 4 { if grind(40000) { let _ = finished.fetch_add(1, .SeqCst) } }
+                else if i == 4 { echo_each(l) }
+                else {
+                    for n in 1u8..=10 { if ping(port, n) == n { let _ = good.fetch_add(1, .SeqCst) } }
+                    finished_at_reply.store(finished.load(.SeqCst), .SeqCst)
+                    l.stop()
+                }
+            }
+            Listener.release(move l)
+        }
+        assert good.load(.SeqCst) == 10
+        assert finished_at_reply.load(.SeqCst) == 0
+    }
+}
+
+test "pause_if_due does nothing outside a fiber" {
+    provide { Fib } { assert grind(5000) }
+}

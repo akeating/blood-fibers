@@ -1,0 +1,306 @@
+/// `std`'s blocking sockets, pollers and `Clock.sleep` in tasks of `FiberTasks`. Nothing here names a fiber.
+namespace demo
+
+fn join_each(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } { for t in move all { std.tasks.Task.join_ok(move t) } }
+
+fn listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })?
+}
+
+/// Sends back what arrives until the peer closes.
+fn echo_one(l: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let s = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move s)
+    loop {
+        let got = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(s, mut got, 65536)? == 0 { return }
+        std.sys.Net.send(s, got.view_of())?
+    }
+}
+
+/// Sends `text` and returns whether the same text comes back.
+fn exchange(s: std.os.Fd, text: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(s, std.bytes.of_str(text))?
+    let got = std.bytes.Bytes.new()
+    while got.len() < text.len() { if std.sys.Net.recv_upto(s, mut got, 65536)? == 0 { return false } }
+    got.view_of() == std.bytes.of_str(text)
+}
+
+fn talk(port: u16, id: u64, rounds: u64) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move s)
+    let right = 0u64
+    for n in 0..rounds {
+        if exchange(s, "client $id, message $n")? { right = right + 1 }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    right
+}
+
+/// `clients` tasks talk to as many echo tasks, which all accept from one listener.
+fn echo_all(clients: u64, rounds: u64) -> u64 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let l = listener()?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    let right = std.sync.Atomic.new<u64>(0)
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..clients {
+            all.push(fork { try { echo_one(l)? } catch { _ => () } })
+            all.push(fork { let _ = right.fetch_add(try { talk(port, i, rounds)? } catch { _ => 0 }, .SeqCst) })
+        }
+        join_each(move all)
+    }
+    right.load(.SeqCst)
+}
+
+test "many tasks talk over blocking sockets on one thread" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } { assert echo_all(60, 10)? == 600 } }
+}
+
+// Some waits look again after 20 to 250 ms in any case, so the next tests have time limits: without them, a wake that
+// never came would only make them slower.
+test "a message wakes the task that waits for it at once" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let start = std.sys.Clock.now()
+        scope {
+            let a = fork { try { echo_one(l)? } catch { _ => () } }
+            let b = fork { try { ask_often(port)? } catch { _ => 0 } }
+            assert std.tasks.Task.join_ok(move b) == 200
+            std.tasks.Task.join_ok(move a)
+        }
+        assert (std.sys.Clock.now() - start) / 1000000 < 1000
+    } }
+}
+
+fn ask_often(port: u16) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move s)
+    let right = 0u64
+    for n in 0..200u64 { if exchange(s, "message $n")? { right = right + 1 } }
+    right
+}
+
+/// Accepts one connection and returns when.
+fn accept_time(l: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    try { std.sys.Net.close_quiet(std.sys.Net.accept(l)?); std.sys.Clock.now() } catch { _ => 0 }
+}
+
+/// How long after one task's accept the next one's came, when both began to wait `ms` before the clients.
+fn turn_delay(ms: i64) -> u64 needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let l = listener()?
+    defer std.sys.Net.close_quiet(move l)
+    let port = std.sys.Net.local_port(l)?
+    scope {
+        let a = fork { accept_time(l) }
+        let b = fork { accept_time(l) }
+        std.sys.Clock.sleep(std.time.millis(ms))
+        for _ in 0..2 { try { std.sys.Net.close_quiet(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?) } catch { _ => () } }
+        let first = std.tasks.Task.join_ok(move a)
+        let second = std.tasks.Task.join_ok(move b)
+        if first == 0 || second == 0 { std.u64.MAX } else if second > first { second - first } else { first - second }
+    }
+}
+
+test "a task that has accepted passes the turn on at once" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let late = std.sync.Atomic.new<u64>(0)
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            // Without a wake, a task that has waited this long looks again after 60 to 110 ms.
+            for i in 0..8i64 {
+                all.push(fork {
+                    let delay = try { turn_delay(500 + i * 47)? } catch { _ => std.u64.MAX }
+                    if delay > 20000000 { let _ = late.fetch_add(1, .SeqCst) }
+                })
+            }
+            join_each(move all)
+        }
+        assert late.load(.SeqCst) == 0
+    } }
+}
+
+test "Clock.sleep pauses only its own task" {
+    provide { std.sys.Clock.Live } { provide { std.tasks.FiberTasks } {
+        let start = std.sys.Clock.now()
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..200 { all.push(fork { std.sys.Clock.sleep(std.time.millis(50)) }) }
+            join_each(move all)
+        }
+        let ms = (std.sys.Clock.now() - start) / 1000000
+        // One after another they would take 10,000 ms.
+        assert ms >= 50 && ms < 2000
+    } }
+}
+
+test "two tasks that send 8 MB to each other at once both finish" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let total = std.sync.Atomic.new<u64>(0)
+        scope {
+            let a = fork { try { swap_large(std.sys.Net.accept(l)?, total)? } catch { _ => () } }
+            let b = fork { try { swap_large(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?, total)? } catch { _ => () } }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+        }
+        assert total.load(.SeqCst) == 2 * LARGE
+    } }
+}
+
+const LARGE: u64 = 8388608
+
+/// One task sends on `s` while another receives from it.
+fn swap_large(move s: std.os.Fd, total: std.sync.Atomic<u64>) needs { std.tasks.Tasks, std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move s)
+    scope {
+        let out = fork {
+            let data: Vec<u8> = Vec.filled<u8>(LARGE, 7)
+            try { std.sys.Net.send(s, data[..])? } catch { _ => () }
+        }
+        let left = LARGE
+        while left > 0 {
+            let got = std.bytes.Bytes.new()
+            let n = std.sys.Net.recv_upto(s, mut got, 65536) ?? 0
+            if n == 0 { break }
+            left = left - n
+            let _ = total.fetch_add(n, .SeqCst)
+        }
+        std.tasks.Task.join_ok(move out)
+    }
+}
+
+/// Hands on each number until `done`. Then it closes the channel, which ends the other task.
+fn pass_on(from: std.sync.Channel<u64>, to: std.sync.Channel<u64>, done: std.sync.Atomic<bool>) {
+    while !done.load(.SeqCst) {
+        let n = try { from.recv()? } catch { _ => break }
+        let _ = to.send(n)
+    }
+    to.close()
+}
+
+test "a silent client and a busy task do not hold up another client" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let done = std.sync.Atomic.new<bool>(false)
+        let right = std.sync.Atomic.new<u64>(0)
+        let start = std.sys.Clock.now()
+        let there: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        let back: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        defer { std.sync.Channel.release(move there); std.sync.Channel.release(move back) }
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..2 { all.push(fork { try { echo_one(l)? } catch { _ => () } }) }
+            // Connects and sends nothing until the other client is done.
+            all.push(fork { try {
+                let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                defer std.sys.Net.close_quiet(move s)
+                while !done.load(.SeqCst) { std.sys.Clock.sleep(std.time.millis(1)) }
+            } catch { _ => () } })
+            // One of these two is always ready to run.
+            all.push(fork { pass_on(there, back, done) })
+            all.push(fork { let _ = there.send(1); pass_on(back, there, done) })
+            all.push(fork {
+                right.store(try { talk(port, 1, 50)? } catch { _ => 0 }, .SeqCst)
+                done.store(true, .SeqCst)
+            })
+            join_each(move all)
+        }
+        assert right.load(.SeqCst) == 50
+        assert (std.sys.Clock.now() - start) / 1000000 < 1000
+    } }
+}
+
+test "each task waits on a poller of its own" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let wrong = std.sync.Atomic.new<u64>(0)
+        let start = std.sys.Clock.now()
+        scope {
+            let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for i in 0..40u64 {
+                all.push(fork {
+                    let events = try { if i == 0 { poll_for(l, 5000)? } else { poll_nothing(100)? } } catch { _ => 99 }
+                    if events != (if i == 0 { 1 } else { 0 }) { let _ = wrong.fetch_add(1, .SeqCst) }
+                })
+            }
+            all.push(fork {
+                std.sys.Clock.sleep(std.time.millis(20))
+                try { std.sys.Net.close_quiet(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?) } catch { _ => () }
+            })
+            join_each(move all)
+        }
+        assert wrong.load(.SeqCst) == 0
+        let ms = (std.sys.Clock.now() - start) / 1000000
+        assert ms >= 100 && ms < 2000
+    } }
+}
+
+fn poll_for(fd: std.os.Fd, ms: u64) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let out: Vec<std.sys.PollEvent> = Vec.new()
+    let n = std.sys.Poll.wait(mut p, mut out, Option.Some(ms * 1000000))?
+    std.sys.Poll.close(mut p)?
+    n
+}
+
+fn poll_nothing(ms: u64) -> u64 needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    let out: Vec<std.sys.PollEvent> = Vec.new()
+    let start = std.sys.Clock.now()
+    let n = std.sys.Poll.wait(mut p, mut out, Option.Some(ms * 1000000))?
+    std.sys.Poll.close(mut p)?
+    if std.sys.Clock.now() - start < ms * 1000000 { 98 } else { n }
+}
+
+/// Runs `wait` for at most 60 ms, and returns whether the limit ended it in time.
+fn ends_in_time(wait: () -> ()) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let is_over = try { with_timeout(std.time.millis(60)) { wait() }; false } catch { std.tasks.Timeout => true }
+    let ms = (std.sys.Clock.now() - start) / 1000000
+    is_over && ms >= 60 && ms < 1000
+}
+
+test "with_timeout ends a wait for a client, for data and in a poller" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let l = listener()?
+        defer std.sys.Net.close_quiet(move l)
+        let s = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+        defer std.sys.Net.close_quiet(move s)
+        assert ends_in_time({ => let got = std.bytes.Bytes.new(); let _ = try std.sys.Net.recv_upto(s, mut got, 16) })
+        std.sys.Net.close_quiet(std.sys.Net.accept(l)?)
+        assert ends_in_time({ => match (try std.sys.Net.accept(l)) { .Ok(c) => std.sys.Net.close_quiet(move c), .Err(_) => () } })
+        assert ends_in_time({ => let _ = try poll_nothing(5000) })
+    } }
+}
+
+fn unused_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = listener()?
+    defer std.sys.Net.close_quiet(move l)
+    std.sys.Net.local_port(l)?
+}
+
+test "a connection that is refused fails" {
+    provide { std.sys.Host } { provide { std.tasks.FiberTasks } {
+        let port = unused_port()?
+        scope {
+            let t = fork {
+                match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+                    .Ok(s) => { std.sys.Net.close_quiet(move s); false },
+                    .Err(e) => match e.kind { .Other { code } => code == std.os.ECONNREFUSED, _ => false },
+                }
+            }
+            assert std.tasks.Task.join_ok(move t)
+        }
+    } }
+}

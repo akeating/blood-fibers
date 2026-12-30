@@ -1,0 +1,4 @@
+namespace long
+
+/// Forks and joins `n` tasks one after another, as the demo's test "stacks are used again".
+pub fn again(n: u64) needs { std.tasks.Tasks } { scope { for i in 0..n { let t = fork { i + 1 }; assert std.tasks.Task.join_ok(move t) == i + 1 } } }

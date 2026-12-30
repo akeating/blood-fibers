@@ -1,0 +1,283 @@
+namespace fibers
+
+fn ms_since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1000000 }
+
+/// One receiver and four senders share a channel that holds 64 items.
+fn messages() needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let ch = Channel.new<u64>(64)
+    let sums = std.sync.Channel.new<u64>(0)
+    let start = std.sys.Clock.now()
+    run(5) { i =>
+        if i == 0 {
+            let sum: u64 = 0
+            for _ in 0..100000 { sum = sum + (try { ch.recv()? } catch { std.sync.ChannelClosed => 0 }) }
+            let _ = sums.try_send(sum)
+        } else {
+            for n in 0..25000 { let _ = ch.send(n) }
+        }
+    }
+    let ms = ms_since(start)
+    let sum = match sums.try_recv() { .Ok(v) => v, .Err(_) => 0 }
+    std.sys.Stdio.eprintln("100000 messages in ${ms} ms, sum ${sum} (expected 1249950000)")
+    std.sync.Channel.release(move sums)
+    Channel.release_with(move ch, ignore)
+}
+
+fn ignore(move _n: u64) {}
+
+fn fiber_sleep(n: u32) needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    run(n) { _ => Fib.sleep_ms(100) }
+    std.sys.Stdio.eprintln("${n} fibers each slept 100 ms: ${ms_since(start)} ms in total")
+}
+
+/// Starts one ordinary Blood task for each sleeper, for comparison.
+fn task_sleep(n: u32) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..n { tasks.push(fork { std.tasks.sleep(std.time.millis(100)) ?? () }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    std.sys.Stdio.eprintln("${n} tasks each slept 100 ms: ${ms_since(start)} ms in total")
+}
+
+/// How many clients `serve` takes. Each has its own fiber.
+const CLIENTS: u32 = 2000
+
+/// A buffer for the worker to change, and where to send it back.
+linear struct Page { text: Vec<u8>, used: u64, reply: Sink<Vec<u8>> }
+
+fn drop_page(move page: Page) needs { Fib } {
+    let Page { reply, .. } = move page
+    Sink.release(move reply)
+}
+
+fn drop_text(move _t: Vec<u8>) {}
+
+/// Changes each buffer to upper case in place, for every connection.
+fn upper_case(inbox: Channel<Page>) needs { Fib } {
+    while true {
+        let Page { text, used, reply } = try { inbox.recv()? } catch { std.sync.ChannelClosed => return }
+        for i in 0..used { if text[i] >= 97 && text[i] <= 122 { text[i] = text[i] - 32 } }
+        let _ = reply.send(move text)
+        Sink.release(move reply)
+    }
+}
+
+/// Reads from the client, lends each buffer to the worker, and writes back the result.
+fn shout(s: Socket, inbox: Channel<Page>) needs { Fib } fails { std.os.Errno } {
+    let replies = Channel.new<Vec<u8>>(1)
+    defer Channel.release_with(move replies, drop_text)
+    // Keep one address for the whole connection. Releasing the last one closes the channel.
+    let address = replies.sink()
+    defer Sink.release(move address)
+    let buffer: Vec<u8> = Vec.filled<u8>(1024, 0)
+    while true {
+        let used = s.read(mut buffer)?
+        if used == 0 { return }
+        if inbox.send(Page { text: move buffer, used, reply: address.share() }) is .Some(back) { drop_page(move back); return }
+        buffer = try { replies.recv()? } catch { std.sync.ChannelClosed => return }
+        s.write(buffer[0..used])?
+    }
+}
+
+/// Prints its port, serves `CLIENTS` connections, then stops. `client.py` talks to it.
+fn serve() needs { Fib, std.tasks.Tasks, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let _ = Fib.allow_open_files(10240)?
+    let listener = Listener.open(0)?
+    defer Listener.release(move listener)
+    std.sys.Stdio.write_out("${listener.port()?}\n")?
+    let inbox = Channel.new<Page>(64)
+    defer Channel.release_with(move inbox) { move page => drop_page(move page) }
+    let left = std.sync.Atomic.new(CLIENTS)
+    let dropped = std.sync.Atomic.new(0u32)
+    let not_accepted = std.sync.Atomic.new(0i32)
+    run(CLIENTS + 1) { i =>
+        if i == 0 { upper_case(inbox) } else {
+            if (try { listener.accept()? } catch { std.os.Errno { code } => { not_accepted.store(code, .SeqCst); Option<Socket>.None } }) is .Some(s) {
+                try { shout(s, inbox)? } catch { std.os.Errno { .. } => { let _ = dropped.fetch_add(1, .SeqCst) } }
+                Socket.release(move s)
+            }
+            if left.fetch_sub(1, .SeqCst) == 1 { inbox.close() }
+        }
+    }
+    std.sys.Stdio.write_out("server: ${dropped.load(.SeqCst)} connections ended with an error, last accept error ${not_accepted.load(.SeqCst)}, peak memory ${Fib.peak_mb()} MB\n")?
+}
+
+/// Echoes until the client finishes, or sends nothing for `limit` ms.
+fn echo_within(s: Socket, limit: u64) needs { Fib } fails { std.os.Errno } {
+    let buffer: Vec<u8> = Vec.filled<u8>(1024, 0)
+    while true {
+        let n = s.read_within(mut buffer, limit)?
+        if n == 0 { return }
+        s.write_within(buffer[0..n], limit)?
+    }
+}
+
+/// 10 silent clients take all 10 handlers for a second. Then 50 clients each ask for one reply.
+fn silent_clients(limit: u64) needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { std.os.Errno } {
+    let l = Listener.open(0)?
+    defer Listener.release(move l)
+    let port = l.port()?
+    let left = std.sync.Atomic.new(50u32)
+    let answered = std.sync.Atomic.new(0u32)
+    let cut_off = std.sync.Atomic.new(0u32)
+    let first = std.sync.Atomic.new(0u64)
+    let start = std.sys.Clock.now()
+    run(70) { i =>
+        if i < 10 {
+            while (try { l.accept()? } catch { std.os.Errno { .. } => Option<Socket>.None }) is .Some(s) {
+                try { echo_within(s, limit)? } catch { std.os.Errno { .. } => { let _ = cut_off.fetch_add(1, .SeqCst) } }
+                Socket.release(move s)
+            }
+        } else if i < 20 {
+            try { let s = Socket.connect(port)?; Fib.sleep_ms(1000); Socket.release(move s) } catch { std.os.Errno { .. } => {} }
+        } else {
+            Fib.sleep_ms(20)
+            try {
+                let s = Socket.connect(port)?
+                defer Socket.release(move s)
+                let byte: Vec<u8> = [65]
+                s.write(byte)?
+                if s.read(mut byte)? == 1 && answered.fetch_add(1, .SeqCst) == 0 { first.store(ms_since(start), .SeqCst) }
+            } catch { std.os.Errno { .. } => {} }
+            if left.fetch_sub(1, .SeqCst) == 1 { l.stop() }
+        }
+    }
+    std.sys.Stdio.eprintln("limit ${limit} ms: ${answered.load(.SeqCst)} of 50 answered, the first after ${first.load(.SeqCst)} ms; ${cut_off.load(.SeqCst)} silent clients cut off")
+}
+
+/// A long calculation. If `polite`, it offers to pause after every 256 steps.
+fn calculate(polite: bool) -> f64 needs { Fib } {
+    let x = 0.5f64
+    for _ in 0..50000 {
+        for i in 0..256 { x = std.f64.sin(x + i.to_f64()) }
+        if polite { Fib.pause_if_due() }
+    }
+    x
+}
+
+/// Four fibers calculate while a client exchanges 100 messages with an echo handler.
+fn calculations(polite: bool) needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { std.os.Errno } {
+    let l = Listener.open(0)?
+    defer Listener.release(move l)
+    let port = l.port()?
+    let first = std.sync.Atomic.new(0u64)
+    let slowest = std.sync.Atomic.new(0u64)
+    let last = std.sync.Atomic.new(0u64)
+    let replies = std.sync.Atomic.new(0u32)
+    let check = std.sync.Atomic.new(0u32)
+    let start = std.sys.Clock.now()
+    run(6) { i =>
+        if i < 4 { if calculate(polite) < 2.0 { let _ = check.fetch_add(1, .SeqCst) } }
+        else if i == 4 {
+            if (try { l.accept()? } catch { std.os.Errno { .. } => Option<Socket>.None }) is .Some(s) {
+                try { echo_within(s, 60000)? } catch { std.os.Errno { .. } => {} }
+                Socket.release(move s)
+            }
+        } else {
+            try {
+                let s = Socket.connect(port)?
+                defer Socket.release(move s)
+                let byte: Vec<u8> = [65]
+                for n in 0..100 {
+                    let sent = std.sys.Clock.now()
+                    s.write(byte)?
+                    if s.read(mut byte)? != 1 { break }
+                    let took = (std.sys.Clock.now() - sent) / 1000
+                    if n == 0 { first.store(ms_since(start), .SeqCst) }
+                    if took > slowest.load(.SeqCst) { slowest.store(took, .SeqCst) }
+                    let _ = replies.fetch_add(1, .SeqCst)
+                }
+                last.store(ms_since(start), .SeqCst)
+            } catch { std.os.Errno { .. } => {} }
+        }
+    }
+    let label = if polite { "with checks" } else { "no checks" }
+    std.sys.Stdio.eprintln("${label}: first reply after ${first.load(.SeqCst)} ms, ${replies.load(.SeqCst)} replies by ${last.load(.SeqCst)} ms, slowest ${slowest.load(.SeqCst)} us; ${check.load(.SeqCst)} calculations done after ${ms_since(start)} ms")
+}
+
+/// Adds up `xs`, offering to pause after every `block` items.
+fn total(xs: [u64], block: u64) -> u64 needs { Fib } {
+    let sum: u64 = 0
+    let at: u64 = 0
+    while at < xs.len() {
+        let end = if at + block < xs.len() { at + block } else { xs.len() }
+        for x in xs[at..end] { sum = sum.wrapping_add(x) }
+        Fib.pause_if_due()
+        at = end
+    }
+    sum
+}
+
+/// The cost of the checks in a loop that does almost nothing else.
+fn cost() needs { Fib, std.sys.Clock, std.sys.Stdio } {
+    let xs: Vec<u64> = Vec.with_capacity(1000000)
+    for n in 0..1000000 { xs.push(n ^ 12345) }
+    for block in [1000000u64, 4096, 256, 16, 1] {
+        let best: u64 = 18446744073709551615
+        let sum: u64 = 0
+        for _ in 0..50 {
+            let start = std.sys.Clock.now()
+            sum = sum.wrapping_add(total(xs, block))
+            let took = std.sys.Clock.now() - start
+            if took < best { best = took }
+        }
+        std.sys.Stdio.eprintln("a check every ${block} items: ${best / 1000} us for 1000000 items (sum ${sum % 1000})")
+    }
+}
+
+/// 8 fibers each add 1 to a shared number 500 times, pausing between reading it and writing it.
+fn locks() needs { Fib, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let plain = std.sync.Atomic.new(0u64)
+    run(8) { _ => for _ in 0..500 { let old = plain.load(.SeqCst); Fib.yield_now(); plain.store(old + 1, .SeqCst) } }
+    std.sys.Stdio.eprintln("no lock: ${plain.load(.SeqCst)} of 4000")
+
+    let locked = Mutex.new(0u64)
+    let start = std.sys.Clock.now()
+    run(8) { _ => for _ in 0..500 { locked.with { mut v => { let old = v; Fib.yield_now(); v = old + 1 } } } }
+    let us = (std.sys.Clock.now() - start) / 1000
+    std.sys.Stdio.eprintln("fibers.Mutex: ${Mutex.into_inner(move locked)} of 4000 in ${us} us")
+
+    let free = Mutex.new(0u64)
+    let began = std.sys.Clock.now()
+    run(1) { _ => for _ in 0..1000000 { free.with { mut v => { v = v + 1 } } } }
+    let each = (std.sys.Clock.now() - began) / 1000000
+    std.sys.Stdio.eprintln("a lock that nobody else wants: ${Mutex.into_inner(move free)} uses, ${each} ns each")
+}
+
+/// A fiber that asks again for a lock it already holds would wait forever, so this traps.
+fn relock() needs { Fib, std.tasks.Tasks } {
+    let m = Mutex.new(0u64)
+    run(1) { _ => m.with { mut _a => m.with { mut b => { b = b + 1 } } } }
+    let _ = Mutex.into_inner(move m)
+}
+
+/// Every fiber waits for a message that nobody sends.
+fn deadlock() needs { Fib, std.tasks.Tasks } {
+    let ch = Channel.new<u64>(1)
+    run(2) { _ => { let _ = ch.recv() ?? 0 } }
+    Channel.release_with(move ch, ignore)
+}
+
+/// `run` can't be called from inside a fiber.
+fn nested() needs { Fib, std.tasks.Tasks } { run(1) { _ => run(1) { _ => Fib.yield_now() } } }
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.os.Errno, std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? "messages"
+    provide { Fib, std.tasks.PoolTasks } {
+        if mode == "messages" { messages() }
+        else if mode == "fibers" { fiber_sleep(240); fiber_sleep(10000) }
+        else if mode == "tasks" { task_sleep(240); task_sleep(1000) }
+        else if mode == "serve" { serve()? }
+        else if mode == "timeouts" { silent_clients(60000)?; silent_clients(100)? }
+        else if mode == "slices" { calculations(false)?; calculations(true)? }
+        else if mode == "cost" { run(1) { _ => cost() } }
+        else if mode == "locks" { locks() }
+        else if mode == "relock" { relock() }
+        else if mode == "deadlock" { deadlock() }
+        else if mode == "nested" { nested() }
+        else { std.sys.Stdio.eprintln("modes: messages fibers tasks serve timeouts slices cost locks relock deadlock nested") }
+    }
+}

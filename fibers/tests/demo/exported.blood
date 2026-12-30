@@ -1,0 +1,54 @@
+namespace demo
+
+/// Blood keeps a list of the result boxes of tasks started below an exported function, so that a trap can free
+/// them. A join has to take its box off that list.
+@export("demo_exported_sum")
+pub fn exported_sum(n: u32) -> u64 {
+    provide { std.tasks.FiberTasks } {
+        scope {
+            let tasks: std.Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+            for i in 0..n {
+                tasks.push(fork {
+                    try { std.tasks.sleep(std.time.millis(1))? } catch { _ => () }
+                    i.to_u64()
+                })
+            }
+            let sum = 0u64
+            for t in move tasks { sum = sum + std.tasks.Task.join_ok(move t) }
+            sum
+        }
+    }
+}
+
+/// Traps while ten of its tasks still wait. A library build returns 0 to the C caller, after the tasks end.
+@export("demo_exported_trap")
+pub fn exported_trap(n: u32) -> u64 {
+    provide { std.tasks.FiberTasks } {
+        let words = std.Vec.filled(64, 7u64)
+        scope {
+            let tasks: std.Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..10 {
+                tasks.push(fork {
+                    try { std.tasks.sleep(std.time.millis(2))? } catch { _ => () }
+                    assert words[63] == 7
+                })
+            }
+            try { std.tasks.sleep(std.time.nanos(1000))? } catch { _ => () }
+            let word = words[n]
+            for t in move tasks { std.tasks.Task.join_ok(move t) }
+            word
+        }
+    }
+}
+
+/// Traps inside a task. That ends the program.
+@export("demo_exported_task_trap")
+pub fn exported_task_trap(n: u32) -> u64 {
+    provide { std.tasks.FiberTasks } {
+        let words = std.Vec.filled(64, 7u64)
+        scope {
+            let t = fork { words[n] }
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}

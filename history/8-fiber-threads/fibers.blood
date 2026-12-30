@@ -1,0 +1,168 @@
+/// Lightweight tasks on one or more threads. A fiber that waits lets the others on its thread run.
+///
+/// A fiber stays on the thread it started on. On that thread, fibers change only where one pauses:
+/// `yield_now`, `pause_if_due`, `sleep_ms`, or a `Channel`, `Sink`, `Mutex`, `Listener` or `Socket`
+/// call that has to wait. Fibers on different threads run at the same time. Blood's own waiting
+/// calls, such as `std.sync.Channel.recv`, block every fiber on the thread.
+namespace fibers
+
+pub shareable extern service Fib {
+    fn new_team(threads: u32, n: u32) -> u32 = "fib_new_team";
+    fn run_part(team: u32, thread: u32, body: (u32) -> (), ctx: std.ffi.Ctx) = "fib_run_part";
+    fn end_team(team: u32) = "fib_end_team";
+    /// Which of the run's threads this fiber is on, from 0.
+    fn thread() -> u32 = "fib_thread";
+    fn yield_now() = "fib_yield";
+    /// Pauses only if this fiber has run for 1 ms without a break. Call it regularly in long loops,
+    /// about once every few microseconds of work. Does nothing outside a fiber.
+    fn pause_if_due() = "fib_pause_if_due";
+    fn sleep_ms(ms: u64) = "fib_sleep_ms";
+    fn new_keys(n: u32) -> u64 = "fib_new_keys";
+    fn deadline(ms: u64) -> u64 = "fib_deadline";
+    fn version(key: u64) -> u32 = "fib_version";
+    fn wait(key: u64, version: u32, deadline: u64) -> u32 = "fib_wait";
+    fn wake(key: u64, most: u32) = "fib_wake";
+    fn new_lock() -> u64 = "fib_new_lock";
+    fn end_lock(key: u64) = "fib_end_lock";
+    fn lock(key: u64, deadline: u64) -> u32 = "fib_lock";
+    fn unlock(key: u64) = "fib_unlock";
+    fn broken() = "fib_broken";
+    fn listen(port: u16) -> i32 fails { std.os.Errno } = "fib_listen";
+    fn port(listener: i32) -> i32 fails { std.os.Errno } = "fib_port";
+    fn accept_version(listener: i32) -> u32 = "fib_accept_version";
+    fn accept(listener: i32, version: u32) -> i32 fails { std.os.Errno } = "fib_accept";
+    fn stop_accepting(listener: i32) = "fib_stop_accepting";
+    fn connect(port: u16) -> i32 fails { std.os.Errno } = "fib_connect";
+    fn read(fd: i32, mut into: [u8], deadline: u64) -> i64 fails { std.os.Errno } = "fib_read";
+    fn write(fd: i32, data: [u8], deadline: u64) -> i64 fails { std.os.Errno } = "fib_write";
+    fn end_writing(fd: i32) -> i32 fails { std.os.Errno } = "fib_end_writing";
+    fn close(fd: i32) = "fib_close";
+    fn abort(fd: i32) = "fib_abort";
+    fn allow_open_files(n: u32) -> i32 fails { std.os.Errno } = "fib_allow_open_files";
+    fn peak_mb() -> u64 = "fib_peak_mb";
+}
+
+priv const ALL: u32 = 4294967295
+priv const NEVER: u64 = 0
+
+/// The time limit of a `_within` call passed first.
+pub struct TimedOut {}
+
+/// Runs `body(0)` to `body(n - 1)`, each on its own fiber, and returns when all have finished. They
+/// share one thread. `body` can use the caller's values, but cannot change its variables.
+/// Traps if a fiber calls it.
+/// Never pause inside `provide { std.mem.Arena }`. Blood keeps one arena position per thread, so fibers
+/// that take turns there overwrite each other's data. The compiler does not refuse it.
+pub fn run(n: u32, body: u32 -> () from {}) needs { Fib, std.tasks.Tasks } { run_on(1, n, body) }
+
+/// Like `run`, but spreads the fibers over `threads` threads: fiber `i` runs on thread `i % threads`.
+/// Traps if the `Tasks` layer can't run that many tasks at once.
+pub fn run_on(threads: u32, n: u32, body: u32 -> () from {}) needs { Fib, std.tasks.Tasks } {
+    assert threads > 0 && threads.to_u64() <= std.tasks.Tasks.width()
+    let team = Fib.new_team(threads, n)
+    assert team != 0
+    scope {
+        // `fork` also makes the compiler check what `body` captures: only values that threads can share.
+        let parts: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for t in 0..threads { parts.push(fork { Fib.run_part(team, t, { i => body(i) }, std.ffi.Ctx.null()) }) }
+        for t in move parts { std.tasks.Task.join_ok(move t) }
+    }
+    Fib.end_team(team)
+}
+
+/// A bounded queue. The fiber pauses when `send` finds it full or `recv` finds it empty.
+pub linear struct Channel<T> { priv inner: std.sync.Channel<T>, priv key: u64 }
+
+/// An address: the sending end of a `Channel`. Releasing the last one closes the channel.
+pub linear struct Sink<T> { priv inner: std.sync.Sink<T>, priv key: u64 }
+
+// `key` is waited on for an item, and `key + 1` for room. Another thread can add an item after a try
+// has failed, so each loop reads the key's version before it tries. `Fib.wait` returns at once if a
+// wake has changed the version since.
+
+pub fn Channel.new<T: ?Discard + std.Portable>(capacity: u64) -> Channel<T> needs { Fib } requires capacity > 0 {
+    Channel<T> { inner: std.sync.Channel.new<T>(capacity), key: Fib.new_keys(2) }
+}
+
+pub fn Channel.sink<T: ?Discard + std.Portable>(ch: Channel<T>) -> Sink<T> {
+    Sink<T> { inner: ch.inner.sink(), key: ch.key }
+}
+
+/// Takes the next item. Fails once the channel is closed and empty.
+pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T needs { Fib } fails { std.sync.ChannelClosed } {
+    loop {
+        let version = Fib.version(ch.key)
+        match move ch.inner.try_recv() {
+            .Ok(item) => { Fib.wake(ch.key + 1, 1); return item }
+            .Err(.Closed) => fail std.sync.ChannelClosed {}
+            .Err(.Empty) => { let _ = Fib.wait(ch.key, version, NEVER); continue }
+        }
+    }
+}
+
+/// Like `recv`, but waits for at most `ms` milliseconds.
+pub fn Channel.recv_within<T: ?Discard + std.Portable>(ch: Channel<T>, ms: u64) -> T needs { Fib } fails { std.sync.ChannelClosed, TimedOut } {
+    let deadline = Fib.deadline(ms)
+    let expired = false
+    loop {
+        let version = Fib.version(ch.key)
+        match move ch.inner.try_recv() {
+            .Ok(item) => { Fib.wake(ch.key + 1, 1); return item }
+            .Err(.Closed) => fail std.sync.ChannelClosed {}
+            .Err(.Empty) => {
+                if expired { fail TimedOut {} }
+                expired = Fib.wait(ch.key, version, deadline) == 0
+                continue
+            }
+        }
+    }
+}
+
+/// Sends `item`, or returns it if the channel is closed.
+pub fn Channel.send<T: ?Discard + std.Portable>(ch: Channel<T>, move item: T) -> Option<T> needs { Fib } {
+    loop {
+        let version = Fib.version(ch.key + 1)
+        match move ch.inner.try_send(move item) {
+            .Ok(_) => { Fib.wake(ch.key, 1); return .None }
+            .Err(e) => match move e {
+                .Closed { item: back } => return .Some(move back)
+                .Full { item: back } => { item = back; let _ = Fib.wait(ch.key + 1, version, NEVER); continue }
+            }
+        }
+    }
+}
+
+/// Refuses new items. Receivers still get what is queued.
+pub fn Channel.close<T: ?Discard + std.Portable>(ch: Channel<T>) needs { Fib } {
+    std.sync.Channel.close(ch.inner)
+    Fib.wake(ch.key, ALL)
+    Fib.wake(ch.key + 1, ALL)
+}
+
+/// Ends the channel and passes `drop_item` everything still queued.
+pub fn Channel.release_with<T: ?Discard + std.Portable>(move ch: Channel<T>, drop_item: (move T) -> () from { drop_item }) {
+    let Channel { inner, .. } = move ch
+    std.sync.Channel.close_drain(move inner, drop_item)
+}
+
+pub fn Sink.send<T: ?Discard + std.Portable>(s: Sink<T>, move item: T) -> Option<T> needs { Fib } {
+    loop {
+        let version = Fib.version(s.key + 1)
+        match move s.inner.try_send(move item) {
+            .Ok(_) => { Fib.wake(s.key, 1); return .None }
+            .Err(e) => match move e {
+                .Closed { item: back } => return .Some(move back)
+                .Full { item: back } => { item = back; let _ = Fib.wait(s.key + 1, version, NEVER); continue }
+            }
+        }
+    }
+}
+
+pub fn Sink.share<T: ?Discard + std.Portable>(s: Sink<T>) -> Sink<T> { Sink<T> { inner: s.inner.share(), key: s.key } }
+
+pub fn Sink.release<T: ?Discard + std.Portable>(move s: Sink<T>) needs { Fib } {
+    let Sink { inner, key } = move s
+    std.sync.Sink.release(move inner)
+    // If that was the last sink, receivers have to learn that the channel closed.
+    Fib.wake(key, ALL)
+}

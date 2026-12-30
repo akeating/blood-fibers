@@ -1,0 +1,478 @@
+diff --git a/compiler/emit/cc/stage.blood b/compiler/emit/cc/stage.blood
+index 38d07ab..77c5445 100644
+--- a/compiler/emit/cc/stage.blood
++++ b/compiler/emit/cc/stage.blood
+@@ -204,12 +204,13 @@ priv fn emit_stage_jobs(
+         let tmp_ll: str = if write_ll {
+             if !dir_ready { stage_dir = emit_make_stage_dir(objs_dir, pid, nonce)?; dir_ready = true }
+             let path = "$stage_dir/${u.bytes_hex}.ll"
++            let fresh = fiber_fresh_addresses(u.ir)
+             try {
+                 if libllvm_level_is_size(stage_level) {
+-                    let patched = emit_ir_with_size_attr(u.ir, stage_level)
++                    let patched = emit_ir_with_size_attr(fresh ?? u.ir, stage_level)
+                     emit_write_exclusive(path, patched)?
+                 } else {
+-                    emit_write_exclusive(path, u.ir)?
++                    emit_write_exclusive(path, fresh ?? u.ir)?
+                 }
+             } catch {
+                 err => { emit_unlink_all(st.staged); std.os.remove_all(stage_dir) ?? (); fail err }
+diff --git a/compiler/emit/libllvm.blood b/compiler/emit/libllvm.blood
+index d668f08..1a77ca3 100644
+--- a/compiler/emit/libllvm.blood
++++ b/compiler/emit/libllvm.blood
+@@ -818,13 +818,37 @@ priv fn libllvm_options_at(base: ObjOptions, level: i32) -> ObjOptions {
+     }
+ }
+ 
++/// `ir` with each lookup of a per-thread address in a form that LLVM does not reuse, or `.None` when there is
++/// nothing to change. A fiber can continue on another thread after any call, where the address is a different one,
++/// and LLVM takes `llvm.threadlocal.address` to be the same everywhere in a function. The instructions are those
++/// that LLVM generates for it on arm64 macOS. Symbols that are internal to a module stay as they are: LLVM does not
++/// see their use in assembly and could remove them. They are used only in functions that never pause.
++pub fn fiber_fresh_addresses(ir: str) -> Option<str> {
++    if !ir.contains("\ntarget triple = \"arm64-apple-") && !ir.contains("\ntarget triple = \"aarch64-apple-") { return .None }
++    let call = "call ptr @llvm.threadlocal.address.p0(ptr @"
++    let parts = ir.split(call)
++    if parts.len() < 2 { return .None }
++    let out = str.with_capacity(ir.len + parts.len() * 160)
++    for i in 0..parts.len() {
++        let part = parts[i]
++        if i == 0 { out.push(part); continue }
++        let end = try { part.find(")")? } catch { _ => { out.push(call); out.push(part); continue } }
++        let sym = part[..end]
++        if ir.contains("\n@$sym = private ") || ir.contains("\n@$sym = internal ") { out.push(call); out.push(part); continue }
++        out.push("call ptr asm sideeffect \"adrp x0, _$sym@TLVPPAGE\\0Aldr x0, [x0, _$sym@TLVPPAGEOFF]\\0Aldr x16, [x0]\\0Ablr x16\", \"={x0},~{x16},~{x17},~{lr},~{cc}\"()")
++        out.push(part[end + 1..])
++    }
++    .Some(out)
++}
++
+ /// Parses `ir` into a fresh module in `ctx`. `LLVMCreateMemoryBufferWithMemoryRangeCopy` guarantees
+ /// a NUL terminator at `buf[len]` (required by `LLLexer`). Frees the buffer only in the
+ /// `ParseApi.CallerFrees` arm, on BOTH success and error paths, so LLVM 18–21
+ /// `LLVMParseIRInContext` (which consumes `MemBuf` unconditionally) never double-frees and LLVM 22+
+ /// never leaks; always frees `OutMessage`.
+ priv fn Llvm.parse_ir(l: Llvm, ctx: u64, ir: str, name: str) -> u64 needs { LlvmC } fails { LlvmFault } {
+-    let buf = LlvmC.membuf(l.membuf, ir, name)
++    let text = fiber_fresh_addresses(ir)
++    let buf = LlvmC.membuf(l.membuf, text ?? ir, name)
+     if buf == 0u64 { fail LlvmFault { msg: "LLVMCreateMemoryBufferWithMemoryRangeCopy returned null" } }
+     let (m, msg): (u64, u64) = (0, 0)
+     let bad: i32 = match l.parse {
+diff --git a/compiler/llvm/body/effects.blood b/compiler/llvm/body/effects.blood
+index 6c367da..9c92559 100644
+--- a/compiler/llvm/body/effects.blood
++++ b/compiler/llvm/body/effects.blood
+@@ -192,7 +192,7 @@ priv fn fn_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: F
+ }
+ 
+ priv fn fn_memory_class_in(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount, mut seen: Vec<u32>, mut ok: Map<u32, FnMemory>) -> FnMemory {
+-    if budget_saves_deadline(m, mut memo, f) { return FnMemory.Impure }
++    if budget_saves_deadline(m, mut memo, f) || fiber_may_check(f) { return FnMemory.Impure }
+     if !(steps is StepCount.Off) { return FnMemory.Impure }
+     if abi.ret is RetAbi.Sret { return FnMemory.Impure }
+     for p in abi.params {
+diff --git a/compiler/llvm/body/function.blood b/compiler/llvm/body/function.blood
+index c832fc9..a3383c3 100644
+--- a/compiler/llvm/body/function.blood
++++ b/compiler/llvm/body/function.blood
+@@ -265,6 +265,10 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
+     deadline_entry(mut e.out, mut run.state, f)
+     // The entry block ends after parameter binding and any debug declarations.
+     division_entry(mut e.out, mut run.state, f, m)
++    if !has_cont_req {
++        run.fiber_checks = plan_fiber_checks(c, m, steps, fn_sym, ops, blocks)
++        fiber_checks_entry(mut e.out, mut run.state, c, run.fiber_checks)
++    }
+     let cont_on: bool = false
+     if std.mem.replace(mut run.cont_req, Option<ContSplitRequest>.None) is Option.Some(creq) {
+         let cplan = cont_bind_emit_plan(m, mut e.memo, c, mut run.state, move creq)?
+@@ -514,6 +518,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails {
+             run.state.cow_active.clear()
+         }
+         if seeded_bb { seeded_bb = false } else { e.out.push("bb_") }; e.out.push_u64(id.to_u64()); e.out.push(":\n")
++        fiber_check_block(mut e.out, mut run.state, m, run.fiber_checks, id)?
+         for k in 0..run.ctx.ownership.blocks[b].dead_on_entry.len() { drop_reg(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].dead_on_entry[k])? }
+         while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx < b {
+             tri_pre_cursor += 1u64
+@@ -708,7 +713,11 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails {
+         if batch_steps {
+             step_charge_n(mut e.out, mut run.state, pending_steps + 1u64, term_origin(run.ctx.f.blocks[b].term))
+         } else if steps_on { step_charge(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }
+-        if jt.active && jt.edge_start[b] < jt.edge_end[b] {
++        if run.fiber_checks.guards.len() > 0 { fiber_check_guard(mut e.out, mut run.state, m, run.fiber_checks, id, run.ctx.f.blocks[b].term, run.flow.prof.get(b)) }
++        if run.fiber_checks.latches.lookup(id) is .Some(l) {
++            run.state.looped = true
++            fiber_check_latch(mut e.out, mut run.state, id, l, run.flow.latch.get(b))
++        } else if jt.active && jt.edge_start[b] < jt.edge_end[b] {
+             let term = jt_rewrite_term(jt, b, run.ctx.f.blocks[b].term)
+             if term_branches_back(term, id) { run.state.looped = true }
+             push_term(mut e.out, mut run.state, run.ctx, m, mut e.memo, term, run.flow.prof.get(b), run.flow.latch.get(b), "", mut ret, mut cm, Option<u64>.Some(b))?
+diff --git a/compiler/llvm/fiber_check.blood b/compiler/llvm/fiber_check.blood
+new file mode 100644
+index 0000000..e7dfa69
+--- /dev/null
++++ b/compiler/llvm/fiber_check.blood
+@@ -0,0 +1,347 @@
++/// Checks that let long calculations take turns when they run on fibers (`std/rt/fiber.blood`).
++///
++/// Compiled code reads one word of the process, `std.rt.ROOT_FIBER_DUE`. A monitor thread raises it when a
++/// thread has run the same fiber for a whole time slice while others may be waiting. Only then does the code
++/// look at its own thread's flag, and the scheduler continues another fiber. Without a scheduler the word
++/// stays 0.
++///
++/// Where the checks are:
++/// - An innermost loop checks once per block of iterations. The loop is split in two: an inner one without a
++///   check, which LLVM can still vectorize, and an outer one that checks and starts the next block. A loop that
++///   ends within its first block never checks. The inner loop is one of these, the first that fits:
++///   1. For a loop that counts up to a bound that stays the same, its own comparison with a nearer bound. It
++///      has as many operations as the loop had before.
++///   2. A count of the iterations that is part of the loop's condition, for a loop that counts up to a bound that
++///      may change. This and the first have one exit, as LLVM needs to vectorize a sum.
++///   3. A count that the block that repeats the loop tests.
++/// - Any other loop checks on each iteration.
++/// - A function that calls itself checks when it starts.
++///
++/// The parts of `std` that run threads, locks and system calls get none.
++namespace compiler;
++
++/// Iterations between two checks, for a loop that calls nothing and for one with calls. A function that is
++/// called has its own checks in its loops.
++priv const CHECK_EVERY: u64 = 1024
++priv const CHECK_EVERY_CALLS: u64 = 16
++priv const CHECK_MAX_BLOCKS: u64 = 4096
++priv const CHECK_SLOW: str = "@blood_fiber_slice"
++
++/// Where one function checks. `latches` has a row for each block that repeats a loop with a jump.
++pub struct FiberChecks {
++    pub entry: bool = false
++    pub headers: Set<u32> = Set.new()
++    pub latches: Map<u32, FiberLatch> = Map.new()
++    /// The headers of the loops that are split.
++    pub split: Set<u32> = Set.new()
++    /// The split loops whose header tests the count or the nearer bound.
++    pub guards: Set<u32> = Set.new()
++    /// The split loops with a nearer bound.
++    pub bounds: Map<u32, FiberBound> = Map.new()
++}
++/// The loop that a block repeats, and the iterations between two checks. 1 leaves the loop in one piece.
++@derive(Copy)
++pub struct FiberLatch { pub header: u32, pub every: u64, pub guarded: bool = false, pub bounded: bool = false }
++
++/// `index < bound` is the condition of a loop: the registers that its header compares, the variable that the
++/// loop counts, and the variable that holds the bound, if it is not a constant.
++@derive(Copy)
++pub struct FiberBound { pub index: u32, pub bound: u32, pub ty: u32, pub index_slot: u32, pub bound_slot: Option<u32> }
++
++/// The parts of `std` without checks: a fiber that paused inside them could hold what the scheduler needs.
++priv const CHECK_NONE: [str; 9] = ["rt.", "sync.", "hot.", "tasks.", "sys.", "os.", "perf.", "mem.", "ffi."]
++priv fn fiber_check_excluded(sym: str) -> bool {
++    for name in CHECK_NONE { if sym.contains("blood$$std.$name") { return true } }
++    false
++}
++
++/// Whether `f` may contain a check. Such a function can run other fibers, so it can't be declared free of
++/// memory effects. This covers every function with a loop, and every function that calls itself.
++pub fn fiber_may_check(f: BirFunction) -> bool {
++    for b in f.blocks { if term_branches_back(b.term, b.id) { return true } }
++    fiber_calls_itself(f)
++}
++
++priv fn fiber_calls_itself(f: BirFunction) -> bool {
++    for b in f.blocks { for inst in b.insts { if inst.op is BirOp.Call { callee, .. } && callee == f.def { return true } } }
++    false
++}
++
++/// Whether block `h` can run once more without a difference: it only computes numbers from what it reads and
++/// borrows.
++priv fn fiber_header_repeats(c: FnCtx, m: BirModule, h: u64) -> bool {
++    if h >= c.ownership.blocks.len() || c.ownership.blocks[h].dead_on_entry.len() != 0 { return false }
++    for inst in c.f.blocks[h].insts {
++        if !(inst.op is BirOp.Const { .. } | BirOp.LoadConstDef { .. } | BirOp.LoadPlace { .. } | BirOp.Copy { .. } | BirOp.Unary { .. }
++            | BirOp.Binary { .. } | BirOp.Cast { .. } | BirOp.StrLen { .. } | BirOp.BufLen { .. } | BirOp.SliceLen { .. } | BirOp.LendPlace { .. }) { return false }
++        if inst.ownership is .Some(own) && !(own is OwnershipOp.Read { .. } | OwnershipOp.Copy { .. } | OwnershipOp.CopyReg { .. } | OwnershipOp.Lend { .. } | OwnershipOp.LendValue { .. } | OwnershipOp.End { .. }) { return false }
++        let (first, second) = op_defs(inst.op)
++        if second is Option.Some { return false }
++        let .Some(dst) = first else { continue }
++        let borrowed = dst.to_u64() < c.ownership.regs.len() && c.ownership.regs[dst.to_u64()].borrowed
++        if !borrowed && !reg_step_scalar(m, c.f.reg_types, dst) { return false }
++    }
++    true
++}
++
++/// The operation in `block` that defines `reg`.
++priv fn fiber_def(f: BirFunction, block: u64, reg: u32) -> Option<u64> {
++    for i in 0..f.blocks[block].insts.len() { if op_defs(f.blocks[block].insts[i].op).0 is .Some(d) && d == reg { return .Some(i) } }
++    .None
++}
++
++/// The variable that `reg` was read from in `block`.
++priv fn fiber_read_slot(f: BirFunction, block: u64, reg: u32) -> Option<u32> {
++    let .Some(i) = fiber_def(f, block, reg) else { return .None }
++    if f.blocks[block].insts[i].op is BirOp.LoadPlace { place, .. } && place.projections.len() == 0 { .Some(place.root) } else { .None }
++}
++
++/// Whether `reg` is `index` plus a constant, computed in `block`.
++priv fn fiber_steps_up(f: BirFunction, block: u64, reg: u32, index: u32) -> bool {
++    let .Some(i) = fiber_def(f, block, reg) else { return false }
++    let BirOp.Binary { op, lhs, rhs, .. } = f.blocks[block].insts[i].op else { return false }
++    if !(op is BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap | BirBinOp.IntAddWrap) { return false }
++    if !(fiber_read_slot(f, block, lhs) is .Some(from) && from == index) { return false }
++    let .Some(k) = fiber_def(f, block, rhs) else { return false }
++    f.blocks[block].insts[k].op is BirOp.Const { value: BirLiteral.Scalar { bits, .. }, .. } && bits >= 1 && bits <= 16
++}
++
++/// The condition of the loop at `h` if it is `index < bound` and each repetition raises the index by a constant.
++/// Its `ty` is `NO_BOUND` when something in the loop may change the bound. `plain` are the variables that are only
++/// read and written whole.
++priv fn fiber_bound(c: FnCtx, m: BirModule, plain: buf<bool>, h: u64, cond: u32, body: Set<u32>, latches: Vec<u32>) -> Option<FiberBound> {
++    let f = c.f
++    let .Some(ci) = fiber_def(f, h, cond) else { return .None }
++    let BirOp.Binary { op: BirBinOp.Lt, operand_ty, lhs, rhs, .. } = f.blocks[h].insts[ci].op else { return .None }
++    if operand_ty.to_u64() >= m.types.len() { return .None }
++    let BirTypeNode.Scalar { scalar } = m.types[operand_ty.to_u64()] else { return .None }
++    if is_float(scalar) || bit_width(scalar) < 32 || bit_width(scalar) > 64 { return .None }
++    let .Some(index) = fiber_read_slot(f, h, lhs) else { return .None }
++    let .Some(bi) = fiber_def(f, h, rhs) else { return .None }
++    let bound_slot = fiber_read_slot(f, h, rhs)
++    let stays = bound_slot is Option.Some || f.blocks[h].insts[bi].op is BirOp.Const { .. }
++    if !plain.get(index.to_u64()) || f.slots[index.to_u64()].ty != operand_ty { return .None }
++    if bound_slot is .Some(b) && (b == index || !plain.get(b.to_u64()) || f.slots[b.to_u64()].ty != operand_ty) { stays = false }
++    // `for` keeps the next index in a variable of its own, and copies it in the block that repeats.
++    let writes = 0u64
++    for b in body.items_view() { for inst in f.blocks[b.to_u64()].insts {
++        if !(inst.op is BirOp.StorePlace { place, .. } && place.projections.len() == 0) { continue }
++        let BirOp.StorePlace { place, src } = inst.op else { continue }
++        if bound_slot is .Some(n) && place.root == n { stays = false }
++        if place.root != index { continue }
++        if !latches.contains(b) { return .None }
++        writes += 1
++        if fiber_steps_up(f, b.to_u64(), src, index) { continue }
++        let .Some(next) = fiber_read_slot(f, b.to_u64(), src) else { return .None }
++        if !plain.get(next.to_u64()) || !fiber_only_steps(f, body, next, index) { return .None }
++    } }
++    if writes != latches.len() { return .None }
++    .Some(FiberBound { index: lhs, bound: rhs, ty: if stays { operand_ty } else { NO_BOUND }, index_slot: index, bound_slot })
++}
++
++priv const NO_BOUND: u32 = 0xFFFFFFFF
++
++/// Whether the loop writes `next` once, and as `index` plus a constant.
++priv fn fiber_only_steps(f: BirFunction, body: Set<u32>, next: u32, index: u32) -> bool {
++    let writes = 0u64
++    for b in body.items_view() { for inst in f.blocks[b.to_u64()].insts {
++        let BirOp.StorePlace { place, src } = inst.op else { continue }
++        if place.root != next { continue }
++        if place.projections.len() != 0 || !fiber_steps_up(f, b.to_u64(), src, index) { return false }
++        writes += 1
++    } }
++    writes == 1
++}
++
++pub fn plan_fiber_checks(c: FnCtx, m: BirModule, steps: StepCount, sym: str, ops: Vec<BirOp>, blocks: Vec<DebugBlock>) -> FiberChecks {
++    let plan = FiberChecks {}
++    let f = c.f
++    if !(target_ptr_width(c.target) is PtrWidth.B64) || c.rt_mode is RtMode.Library || !(steps is StepCount.Off) { return plan }
++    if f.signal_safe || f.export_name is Option.Some || fiber_check_excluded(sym) { return plan }
++    plan.entry = fiber_calls_itself(f)
++    let nb = blocks.len()
++    if nb != f.blocks.len() || !(block_id_map(f.blocks) is BlockIdMap.Identity) { return plan }
++    let edges = backedges(blocks)
++    if edges.len() == 0 { return plan }
++    let all: Set<u32> = Set.new()
++    for e in edges { let _ = all.insert(e.header) }
++    if nb > CHECK_MAX_BLOCKS { plan.headers = move all; return plan }
++    let preds: Vec<Vec<u32>> = []
++    for _ in 0..nb { preds.push([]) }
++    for b in 0..nb { for to in blocks[b].edges { preds[to.to_u64()].push(b.to_u32()) } }
++    let plain = plain_scalar_slots(f, ops)
++    for h in all.items_view() {
++        // Every block that repeats this loop has to do it with a jump, which can go through a check.
++        let latches: Vec<u32> = []
++        let jumps = true
++        for e in edges { if e.header == h {
++            latches.push(e.latch)
++            if !(f.blocks[e.latch.to_u64()].term is BirTerminator.Jump { .. }) { jumps = false }
++        } }
++        if !jumps { let _ = plan.headers.insert(h); continue }
++        // The loop's blocks: those that reach a latch without passing the header.
++        let body: Set<u32> = Set.new()
++        let _ = body.insert(h)
++        let todo = latches.clone()
++        while todo.len() > 0 {
++            let b = todo[todo.len() - 1]
++            todo.truncate(todo.len() - 1)
++            if !body.insert(b) { continue }
++            for p in preds[b.to_u64()] { if !body.contains(p) { todo.push(p) } }
++        }
++        let every = CHECK_EVERY
++        if body.contains(0) { every = 1 }
++        for b in body.items_view() {
++            if b != h && all.contains(b) { every = 1; break }
++            for inst in f.blocks[b.to_u64()].insts {
++                if inst.op is BirOp.Call { .. } | BirOp.CallFn { .. } | BirOp.CCall { .. } { every = CHECK_EVERY_CALLS; break }
++            }
++        }
++        let guarded = false
++        if every > 1 && f.blocks[h.to_u64()].term is BirTerminator.Branch { cond, then_bb, else_bb, .. }
++            && !body.contains(else_bb) && fiber_header_repeats(c, m, h.to_u64()) {
++            if body.contains(then_bb) && fiber_bound(c, m, plain, h.to_u64(), cond, body, latches) is .Some(bound) {
++                guarded = true
++                let _ = plan.guards.insert(h)
++                if bound.ty != NO_BOUND { let _ = plan.bounds.insert(h, bound) }
++            }
++        }
++        for l in latches { let _ = plan.latches.insert(l, FiberLatch { header: h, every, guarded, bounded: plan.bounds.contains(h) }) }
++        if every > 1 { let _ = plan.split.insert(h) }
++    }
++    plan
++}
++
++/// Emits what the function's checks need before its first block: a counter for each loop that is split.
++pub fn fiber_checks_entry(mut out: str, mut fe: FnEmitter, c: FnCtx, plan: FiberChecks) {
++    if !plan.entry && plan.headers.len() == 0 && plan.latches.len() == 0 { return }
++    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Root))
++    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tls))
++    fe.traps.sites.push(text_def_row(CHECK_SLOW, fiber_slice_text(c), true))
++    for h in plan.split.items_view() { if !plan.bounds.contains(h) { out.push("  %fck_count_$h = alloca i32, align 4\n") } }
++}
++
++/// The slow path: asks this thread's scheduler for a change of turns when the thread is the one that is due.
++priv fn fiber_slice_text(c: FnCtx) -> str {
++    let tls = rt_tls_addr_call(c.rt_mode, c.target, rt_singleton(RtSingleton.Tls).sym)
++    "define internal void $CHECK_SLOW() cold noinline {
++  %t = $tls
++  %fp = getelementptr inbounds i8, ptr %t, i64 ${std.rt.TLS_FIBER_DUE}
++  %due = load atomic i64, ptr %fp monotonic, align 8
++  %is = icmp ne i64 %due, 0
++  br i1 %is, label %look, label %done
++look:
++  %sp = getelementptr inbounds i8, ptr %t, i64 ${std.rt.TLS_DET_SCHED}
++  %s = load ptr, ptr %sp, align 8
++  %none = icmp eq ptr %s, null
++  br i1 %none, label %done, label %call
++call:
++  %hp = getelementptr inbounds i8, ptr %s, i64 ${std.rt.DET_TLS_HOOK_FP}
++  %h = load ptr, ptr %hp, align 8
++  %a = ptrtoint ptr %s to i64
++  %r = call i64 %h(i64 ${std.rt.FIBER_OP_SLICE}, i64 %a, i64 0, i64 0, i64 0)
++  br label %done
++done:
++  ret void
++}"
++}
++
++/// Emits one check, and the label `go` that the code after it goes under.
++pub fn fiber_check(mut out: str, mut fe: FnEmitter, go: str) {
++    let n = fresh_tmp(mut fe)
++    out.push("  %fck_v_$n = load atomic i64, ptr getelementptr inbounds (i8, ptr ${rt_singleton(RtSingleton.Root).sym}, i64 ${std.rt.ROOT_FIBER_DUE}) monotonic, align 8\n")
++    out.push("  %fck_is_$n = icmp ne i64 %fck_v_$n, 0\n")
++    out.push("  br i1 %fck_is_$n, label %fck_slow_$n, label %$go${cold_branch_prof(ColdEdge.Then)}\n")
++    out.push("fck_slow_$n:\n  call void $CHECK_SLOW()")
++    push_inst_end(mut out, fe)
++    out.push("  br label %$go\n$go:\n")
++}
++
++/// Emits the start of a block that needs something: the check of a header, or a split loop's two headers.
++pub fn fiber_check_block(mut out: str, mut fe: FnEmitter, m: BirModule, plan: FiberChecks, id: u32) fails { BodyGap } {
++    if (plan.entry && id == 0) || plan.headers.contains(id) { fiber_check(mut out, mut fe, "fck_go_$id") }
++    if plan.bounds.lookup(id) is .Some(b) {
++        // The nearer bound: the index plus the size of a block, or the loop's own bound if that comes first.
++        let every = CHECK_EVERY_CALLS
++        for l in plan.latches.values_view() { if l.header == id { every = l.every } }
++        let ty = scalar_name(m, b.ty)
++        let less = if is_signed_int(scalar_of(m, b.ty)) { "slt" } else { "ult" }
++        let from = slot_ptr(fe, b.index_slot)?
++        out.push("  %fck_i_$id = load $ty, ptr $from\n")
++        let bound = if b.bound_slot is .Some(n) {
++            let at = slot_ptr(fe, n)?
++            out.push("  %fck_n_$id = load $ty, ptr $at\n")
++            "%fck_n_$id"
++        } else { fe.frame.regs[b.bound.to_u64()].clone() }
++        out.push("  %fck_a_$id = add $ty %fck_i_$id, $every\n")
++        out.push("  %fck_w_$id = icmp $less $ty %fck_a_$id, %fck_i_$id\n")
++        out.push("  %fck_s_$id = select i1 %fck_w_$id, $ty $bound, $ty %fck_a_$id\n")
++        out.push("  %fck_l_$id = icmp $less $ty %fck_s_$id, $bound\n")
++        out.push("  %fck_end_at_$id = select i1 %fck_l_$id, $ty %fck_s_$id, $ty $bound\n")
++        out.push("  br label %fck_in_$id\nfck_in_$id:\n")
++        return
++    }
++    if plan.split.contains(id) {
++        out.push("  store i32 0, ptr %fck_count_$id, align 4\n  br label %fck_in_$id\nfck_in_$id:\n")
++    }
++}
++
++/// Emits the jump that repeats a loop, in place of block `id`'s own. `latch` is the loop's metadata.
++pub fn fiber_check_latch(mut out: str, mut fe: FnEmitter, id: u32, l: FiberLatch, latch: str) {
++    let h = l.header
++    if l.bounded {
++        out.push("  br label %fck_in_$h$latch")
++        push_inst_end(mut out, fe)
++        return
++    }
++    if l.every > 1 {
++        out.push("  %fck_c_$id = load i32, ptr %fck_count_$h, align 4\n")
++        out.push("  %fck_n_$id = add nuw nsw i32 %fck_c_$id, 1\n")
++        out.push("  store i32 %fck_n_$id, ptr %fck_count_$h, align 4\n")
++        if l.guarded {
++            out.push("  br label %fck_in_$h$latch")
++            push_inst_end(mut out, fe)
++            return
++        }
++        out.push("  %fck_more_$id = icmp ult i32 %fck_n_$id, ${l.every}\n")
++        out.push("  br i1 %fck_more_$id, label %fck_in_$h, label %fck_end_$id$latch")
++        push_inst_end(mut out, fe)
++        out.push("fck_end_$id:\n")
++    }
++    fiber_check(mut out, mut fe, "fck_next_$id")
++    out.push("  br label %bb_$h")
++    if l.every == 1 { out.push(latch) }
++    push_inst_end(mut out, fe)
++}
++
++/// Emits what comes before the branch of a header that tests the count, block `id`. The loop goes on while its
++/// condition holds and the block of iterations is not over. When only the block is over, this checks and starts
++/// the next one. The branch after this then leaves the loop. `every` is the size of a block.
++pub fn fiber_check_guard(mut out: str, mut fe: FnEmitter, m: BirModule, plan: FiberChecks, id: u32, term: BirTerminator, prof: str) {
++    if !plan.guards.contains(id) { return }
++    let BirTerminator.Branch { cond, then_bb: inside, .. } = term else { return }
++    let every = CHECK_EVERY_CALLS
++    for l in plan.latches.values_view() { if l.header == id { every = l.every } }
++    let holds = fe.frame.regs[cond.to_u64()]
++    if plan.bounds.lookup(id) is .Some(b) {
++        let less = if is_signed_int(scalar_of(m, b.ty)) { "slt" } else { "ult" }
++        out.push("  %fck_near_$id = icmp $less ${scalar_name(m, b.ty)} ${fe.frame.regs[b.index.to_u64()]}, %fck_end_at_$id\n")
++        out.push("  br i1 %fck_near_$id, label %fck_go_$id, label %fck_end_$id$prof")
++        push_inst_end(mut out, fe)
++        // The checks of an index in the loop still follow from the loop's own bound.
++        out.push("fck_go_$id:\n  call void @llvm.assume(i1 $holds)")
++        push_inst_end(mut out, fe)
++        out.push("  br label %bb_$inside\nfck_end_$id:\n  br i1 $holds, label %fck_due_$id, label %fck_out_$id\nfck_due_$id:\n")
++        fiber_check(mut out, mut fe, "fck_next_$id")
++        out.push("  br label %bb_$id\nfck_out_$id:\n")
++        return
++    }
++    out.push("  %fck_c_$id = load i32, ptr %fck_count_$id, align 4\n")
++    out.push("  %fck_more_$id = icmp ult i32 %fck_c_$id, $every\n")
++    out.push("  %fck_both_$id = and i1 $holds, %fck_more_$id\n")
++    out.push("  br i1 %fck_both_$id, label %bb_$inside, label %fck_end_$id$prof")
++    push_inst_end(mut out, fe)
++    out.push("fck_end_$id:\n  br i1 $holds, label %fck_due_$id, label %fck_out_$id\nfck_due_$id:\n")
++    fiber_check(mut out, mut fe, "fck_next_$id")
++    out.push("  br label %bb_$id\nfck_out_$id:\n")
++}
+diff --git a/compiler/llvm/llvm_body.blood b/compiler/llvm/llvm_body.blood
+index b88f547..8ad6a3a 100644
+--- a/compiler/llvm/llvm_body.blood
++++ b/compiler/llvm/llvm_body.blood
+@@ -726,6 +726,8 @@ pub struct FnEmit {
+     cont_req: Option<ContSplitRequest> = Option<ContSplitRequest>.None
+     /// Cell-bound continuation plan populated by `prepare_function` when `cont_req` is `Some`.
+     cont_plan: Option<ContEmitPlan> = Option<ContEmitPlan>.None
++    /// Where this function lets other fibers run (`compiler/llvm/fiber_check.blood`).
++    fiber_checks: FiberChecks = FiberChecks {}
+     /// Optional precomputed CFG cycles reused by `prepare_function` to avoid recomputing SCCs.
+     priv precomputed_cycles: Option<BlockCycles> = .None
+     priv clmul_override: ClmulOverride = .Auto

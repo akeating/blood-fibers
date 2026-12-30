@@ -1,0 +1,43 @@
+/// `demo MODE N RUNNER`, where RUNNER is `fibers` or `pool`.
+namespace demo
+
+fn work(mode: str, n: u64) -> str needs { std.tasks.Tasks, ThreadId } {
+    match mode {
+        "messages" => "${round_trips(n)} round trips",
+        "forks" => "sum ${forks(n)}",
+        "sleep" => "${sleepers(n)} slept",
+        "scale" => "${calculations(n)} calculations",
+        "tree" => "${tree(n)} ends",
+        "jobs" => "sum ${small_jobs(1000, n, 0)} from 1000 workers",
+        "spread" => {
+            let fresh = 0u64
+            for _ in 0..n { fresh = fresh + spread(300, 5, 1, 0) }
+            "of ${n * 5} jobs, ${spread(300, 5, n, 0)} had a thread of their own, $fresh in new pools, and ${spread(1000, 4, n, 4)} of ${n * 4} beside 4 long ones"
+        },
+        "pairs" => "${pairs_of(n, 2000)} pairs right",
+        "deadlock" => {
+            let empty: std.sync.Channel<u64> = std.sync.Channel.new(1)
+            scope { let t = fork { try { empty.recv()? } catch { _ => 0 } }; let _ = std.tasks.Task.join_ok(move t) }
+            std.sync.Channel.release(move empty)
+            "ended"
+        },
+        _ => {
+            let (wrong, sum) = waiters(n)
+            let all = n * ROUNDS
+            "$wrong of $all rounds found wrong memory, sum ${if sum == all * (all + 1) / 2 { "correct" } else { "wrong" }}"
+        },
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let mode = std.sys.Env.arg(0) ?? "wait"
+    let n = std.num.parse_u64(std.sys.Env.arg(1) ?? "10000") ?? 10000
+    let start = std.sys.Clock.now()
+    let result = if (std.sys.Env.arg(2) ?? "fibers") == "pool" {
+        provide { std.tasks.PoolTasks, ThreadId } { work(mode, n) }
+    } else {
+        provide { std.tasks.FiberTasks, ThreadId } { work(mode, n) }
+    }
+    let ns = std.sys.Clock.now() - start
+    std.sys.Stdio.eprintln("$result, ${ns / 1000000} ms, ${ns / n} ns each")
+}

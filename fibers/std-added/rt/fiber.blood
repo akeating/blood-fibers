@@ -1,0 +1,1877 @@
+/// Fibers for `fork`: many tasks take turns on a few threads, each on its own stack.
+///
+/// [[std.tasks.FiberTasks]] starts a scheduler on the thread that opens its scope. While it runs, `fork`
+/// queues a job, and the waits and wakes that every blocking `std` call goes through (`park_u32`,
+/// `park_u32_timeout`, `wake_one_u32`, `wake_all_u32`) pause and continue fibers instead of the thread.
+/// They reach this file through [[det_sched_dispatch]], so programs without fibers do not contain it.
+/// Waits for sockets and pollers go through [[fiber_wait_fd]]: a kernel queue watches the descriptors, and the
+/// thread waits in it when no fiber can run.
+///
+/// Threads: jobs that have not started can move. The first forks start worker threads, up to the number of
+/// CPUs or `BLOOD_THREADS`, each with a scheduler of its own. A thread with nothing to do takes jobs from the
+/// others' queues. Some of a thread's state belongs to the running task: the arena, the allocation counts and
+/// limits, the open scopes and the words in `FIBER_TLS`. [[fiber_switch]] exchanges it, so each fiber has its own.
+///
+/// Fibers that wait for an address are in one table for the whole process, so any thread can wake them. A
+/// thread that wakes another thread's fiber puts it in that scheduler's mailbox, and only its own thread
+/// continues it.
+///
+/// Long calculations: a monitor thread notices a thread that has run the same fiber for `FIBER_SLICE_NS`, and
+/// loops ask for it now and then ([[fiber_slice]]). That needs a compiler that adds these checks. Without them,
+/// a fiber runs until it waits.
+///
+/// A fiber that was interrupted in this way can go on in another thread: at the end of a slice, a thread hands its
+/// other interrupted fibers to workers that sleep ([[fiber_share]]). The compiler has to look up a thread's data
+/// afresh each time for this, because an address from before the pause belongs to the other thread. Fibers that wait
+/// stay on their thread. A stack belongs to the scheduler that mapped it and goes back there when its job ends.
+namespace std.rt;
+
+/// A fiber's block, aligned to its size: a guard page, the stack, and the record at the end. The system
+/// gives memory only to the pages that a fiber touches.
+priv const FIBER_BLOCK: u64 = 1048576
+priv const FIBER_GUARD: u64 = 16384
+priv const FIBER_RECORD: u64 = 2048
+/// Blocks are mapped this many at a time.
+priv const FIBER_CHUNK: u64 = 64
+
+// A fiber's record, in byte offsets. The list it is in (0 for none), and its neighbours there.
+priv const FB_LIST: u64 = 0
+priv const FB_NEXT: u64 = 8
+priv const FB_PREV: u64 = 16
+/// The address it waits on.
+priv const FB_ADDR: u64 = 24
+/// Its place among the timers (0 for none) and the time it is set for.
+priv const FB_SLOT: u64 = 32
+priv const FB_WAKE_AT: u64 = 40
+/// The result box of the task it joins, [[FIBER_JOIN_ALL]] at the end of a scope, or 0.
+priv const FB_JOIN: u64 = 48
+priv const FIBER_JOIN_ALL: u64 = 1
+priv const FB_NEW: u64 = 56
+/// The job it runs, and the scheduler it belongs to.
+priv const FB_JOB: u64 = 64
+priv const FB_OWNER: u64 = 72
+/// The scheduler that mapped its stack, and 1 while it is on its way to another thread.
+priv const FB_HOME: u64 = 80
+priv const FB_MOVES: u64 = 88
+/// ThreadSanitizer's record of the fiber, or 0.
+priv const FB_TSAN: u64 = 96
+/// Its entry in the list of a descriptor while it waits for both that and an address ([[fiber_wait_fd_or]]):
+/// the first four words of a record, so that the same functions work on it.
+priv const FB_ENTRY: u64 = 1664
+/// The per-thread state while the fiber is paused: 9 words, then `FIBER_TLS_WORDS`.
+priv const FB_STATE: u64 = 128
+priv const FB_TLS: u64 = 200
+/// A `ucontext_t` (880 bytes on arm64 macOS) to start it, and a `jmp_buf` (192 bytes) to continue it.
+priv const FB_CONTEXT: u64 = 512
+priv const FB_REGISTERS: u64 = 1408
+
+// A job, in byte offsets: the live word of its scope, its code, the scheduler of the thread that opened the first
+// scope around it, and whether [[TM_CAUGHT]] counts it. Its captures follow.
+priv const JB_LIVE: u64 = 0
+priv const JB_CODE: u64 = 8
+priv const JB_ROOT: u64 = 16
+priv const JB_CAUGHT: u64 = 24
+priv const JB_PAY: u64 = 32
+priv const JB_ENV: u64 = 48
+
+// The scheduler, in byte offsets. It begins as a [[DetTlsSlot]], which [[det_sched_dispatch]] reads.
+priv const FS_MAGIC: u64 = 24
+priv const FS_CURRENT: u64 = 40
+priv const FS_READY: u64 = 48
+// Fibers that used up a slice. They continue when nothing else is ready. A list takes two words.
+priv const FS_LATER: u64 = 200
+/// How many jobs in a row this thread started beside fibers in `FS_LATER`, and when it may start the next.
+priv const FS_EAGER: u64 = 216
+priv const FS_START_AT: u64 = 224
+/// How many fibers are in `FS_LATER`. Other threads read it.
+priv const FS_HELD: u64 = 232
+/// A fiber that ended on a thread that did not map its stack. It goes home when the thread has left the stack.
+priv const FS_ENDED: u64 = 240
+/// Addresses of ThreadSanitizer's functions for fibers, all 0 in a program built without it: to switch, to name
+/// the current fiber, to add one and to remove one.
+priv const FS_TSAN: u64 = 248
+priv const FS_TSAN_CURRENT: u64 = 256
+priv const FS_TSAN_CREATE: u64 = 264
+priv const FS_TSAN_DESTROY: u64 = 272
+priv const FS_TIMED: u64 = 64
+priv const FS_FREE: u64 = 72
+/// How many fibers run a job here.
+priv const FS_LIVE: u64 = 88
+priv const FS_SCOPES: u64 = 96
+priv const FS_TURNS: u64 = 104
+priv const FS_CHUNKS: u64 = 112
+priv const FS_WAITING: u64 = 120
+/// The kernel queue plus 1 (0 before the first wait), how many fibers wait for descriptors, and when the
+/// scheduler last asked the queue.
+priv const FS_QUEUE: u64 = 128
+priv const FS_WATCHING: u64 = 136
+priv const FS_LOOKED: u64 = 144
+/// 1 for a worker thread, its place in [[TM_TABLE]], and the next unused scheduler.
+priv const FS_WORKER: u64 = 152
+priv const FS_INDEX: u64 = 160
+priv const FS_SPARE: u64 = 168
+/// 1 while [[TM_HUNTING]] counts this thread, and 1 when it took a job since it last slept.
+priv const FS_HUNTS: u64 = 176
+priv const FS_BUSY: u64 = 184
+priv const FS_STOLEN: u64 = 192
+// Words that other threads write, each group on cache lines of its own.
+/// Fibers of this scheduler that other threads woke, the last one first.
+priv const FS_MAIL: u64 = 512
+/// How many fibers are in the mailbox, or about to be.
+priv const FS_COMING: u64 = 520
+/// Stacks of this scheduler that come back from other threads, and how many are away.
+priv const FS_RETURNED: u64 = 528
+priv const FS_AWAY: u64 = 536
+/// Whether the thread sleeps (`SLEEP_*`). It waits on this word, or in its kernel queue.
+priv const FS_SLEEP: u64 = 640
+/// The queue of jobs: its lock, how many there are, and the place of the oldest.
+priv const FS_JOBS_LOCK: u64 = 768
+priv const FS_JOBS: u64 = 776
+priv const FS_JOBS_FROM: u64 = 784
+/// Jobs on their way from another queue.
+priv const FS_TAKEN: u64 = 896
+// The address of the thread's [[TLS_FIBER_DUE]] with a lock for it, and a count for the monitor: it changes at
+// each change of turns.
+priv const FS_DUE_LOCK: u64 = 1216
+priv const FS_DUE_AT: u64 = 1224
+priv const FS_CHANGES: u64 = 1232
+/// The record of the code that opened the first scope. It runs on the thread's own stack.
+priv const FS_MAIN: u64 = 2048
+/// Fibers that wait for a descriptor or a time, in lists by key, and the timers: a heap from slot 1 with the
+/// earliest first.
+priv const FS_LISTS: u64 = 4096
+priv const FIBER_LISTS: u64 = 65536
+priv const FS_TIMERS: u64 = 1052672
+priv const FIBER_MAX: u64 = 4194304
+/// Room for one change or `FIBER_EVENTS` answers of the kernel queue, and a time limit after them.
+priv const FS_EVENTS: u64 = 34607104
+priv const FIBER_EVENTS: u64 = 64
+priv const FIBER_EVENT_BYTES: u64 = 48
+priv const FS_LIMIT: u64 = 34610176
+/// The jobs, in a ring of `FIBER_MAX`.
+priv const FS_RING: u64 = 34611200
+priv const FS_BYTES: u64 = 68173824
+
+priv const SLEEP_NO: u32 = 0
+priv const SLEEP_UNTIL_WOKEN: u32 = 1
+priv const SLEEP_WITH_LIMIT: u32 = 2
+priv const SLEEP_IN_QUEUE: u32 = 3
+priv const SLEEP_ENDED: u32 = 4
+
+// What all threads share, in byte offsets from the address in [[ROOT_FIBER_TEAM]]. It begins as a
+// [[DetTlsSlot]] too, so that a thread without fibers can wake one.
+priv const TM_LOCK: u64 = 64
+priv const TM_COUNT: u64 = 72
+priv const TM_SPARE: u64 = 80
+priv const TM_WORKERS: u64 = 88
+priv const TM_WIDTH: u64 = 96
+/// 1 when the program had no other threads before the first scheduler started.
+priv const TM_ALONE: u64 = 104
+/// How many workers look for jobs, a bit for each worker that sleeps, and how often a sleeper was woken.
+priv const TM_HUNTING: u64 = 128
+priv const TM_IDLE: u64 = 256
+priv const TM_WAKES: u64 = 384
+/// The schedulers.
+priv const TM_TABLE: u64 = 4096
+priv const TEAM_MAX: u64 = 4096
+/// Fibers that wait for an address: a lock, how many, and the first and last in each list.
+priv const TM_LISTS: u64 = 65536
+priv const TEAM_LISTS: u64 = 16384
+priv const TEAM_LIST_BYTES: u64 = 64
+priv const TL_COUNT: u64 = 8
+priv const TL_FIBERS: u64 = 16
+/// Unfinished jobs of scopes that a caught trap can end, counted by the address of their live word.
+priv const TM_CAUGHT: u64 = 1114112
+priv const TEAM_CAUGHT: u64 = 4096
+// The monitor thread: whether it has started or sleeps, and the changes that it saw last at each scheduler.
+priv const TM_MONITOR: u64 = 512
+priv const TM_SEEN: u64 = 1146880
+priv const TM_BYTES: u64 = 1179648
+
+// The helper threads: a lock, the first and last call that no helper has taken yet, how many threads there are,
+// how many of them have no call, and how many calls are not taken. TM_HELP_WORD changes with each call that is
+// added. TM_LENT counts the calls that have not ended.
+priv const TM_HELP_LOCK: u64 = 640
+priv const TM_HELP_FIRST: u64 = 648
+priv const TM_HELP_LAST: u64 = 656
+priv const TM_HELPERS: u64 = 664
+priv const TM_HELP_IDLE: u64 = 672
+priv const TM_HELP_QUEUED: u64 = 680
+priv const TM_HELP_WORD: u64 = 688
+priv const TM_LENT: u64 = 768
+/// The most helper threads. Further calls wait for one of them to end.
+priv const FIBER_HELPERS: u64 = 256
+
+// A lent call: the closure's address and context, the next call, whether it ended, and the counts and limits of
+// the fiber that waits for it.
+priv const LD_CODE: u64 = 0
+priv const LD_CTX: u64 = 8
+priv const LD_NEXT: u64 = 16
+priv const LD_DONE: u64 = 24
+priv const LD_STATE: u64 = 32
+
+/// A thread takes at most this many jobs from another one at a time.
+priv const FIBER_TAKE: u64 = 32
+/// A scheduler starts its newest job, but the oldest one this often.
+priv const FIBER_OLDEST: u64 = 64
+/// How long a thread that ran jobs keeps looking for more before it sleeps.
+priv const FIBER_HUNT_NS: u64 = 10000
+/// A worker without tasks keeps its extra stacks for this long.
+priv const FIBER_KEEP_NS: u64 = 100000000
+priv const FIBER_MAGIC: u64 = 0x426C6F6F64466962
+/// Ready fibers run this many turns between looks at the clock.
+priv const FIBER_TURNS: u64 = 16
+/// A queue calls one more thread each time it has this many more jobs.
+priv const FIBER_MANY: u64 = 16
+/// How many fibers a wake that can choose looks at, when a thread sleeps and when none does.
+priv const FIBER_CHOICES: u64 = 32
+priv const FIBER_FEW: u64 = 4
+/// While fibers are ready, the scheduler asks the kernel queue at most this often.
+priv const FIBER_LOOK_NS: u64 = 50000
+/// How long a wait lasts for a descriptor that the queue cannot watch. The caller then tries again.
+priv const FIBER_RETRY_NS: u64 = 1000000
+/// Marks what a fiber waits on as a descriptor, which no address matches.
+priv const FIBER_FD_TAG: u64 = 0x8000000000000000
+priv const FIBER_NO_FD: u64 = 0xFFFFFFFFFFFFFFFF
+/// The key of the event that wakes a thread in its kernel queue. No fiber waits on it.
+priv const FIBER_WAKE_KEY: u64 = 0xFFFFFFFF00000000
+
+pub const FIBER_OP_ENTER: u64 = 20
+pub const FIBER_OP_LEAVE: u64 = 21
+pub const FIBER_OP_SPAWN: u64 = 22
+pub const FIBER_OP_JOIN: u64 = 23
+pub const FIBER_OP_UNWIND: u64 = 24
+pub const FIBER_OP_WAIT_FD: u64 = 25
+/// Sent by compiled code.
+pub const FIBER_OP_SLICE: u64 = 26
+pub const FIBER_OP_LEND: u64 = 27
+
+/// How long a fiber may calculate while others wait: between one and two of these.
+priv const FIBER_SLICE_NS: u64 = 2000000
+/// How much longer each job in a row waits that a thread starts beside interrupted fibers, up to four times this.
+priv const FIBER_START_NS: u64 = 10000000
+priv const FIBER_EAGER_MOST: u64 = 3
+/// The same while another thread has fewer fibers to run.
+priv const FIBER_UNEVEN_NS: u64 = 100000000
+/// The monitor sleeps after this many looks at threads that all sleep.
+priv const FIBER_MONITOR_IDLE: u64 = 10
+priv const MONITOR_ON: u32 = 1
+priv const MONITOR_SLEEPS: u32 = 2
+
+@target(os: "linux", os: "macos")
+/// ThreadSanitizer keeps a record of the calls on each stack. Without these calls it would keep one for each
+/// thread, and a fiber that enters functions on one thread and leaves them on another would overflow it.
+priv shareable extern service FiberTsan {
+    @indirect fn current(code: u64) -> u64;
+    @indirect fn create(code: u64, flags: u32) -> u64;
+    @indirect fn destroy(code: u64, fiber: u64);
+    @indirect fn switch_to(code: u64, fiber: u64, flags: u32);
+}
+
+/// Finds ThreadSanitizer's functions, which only a program built with it has.
+@overflow(wrap)
+priv fn fiber_find_tsan(s: u64) {
+    let all = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT }
+    let switch_to = rt_dlsym_optional(all, "__tsan_switch_to_fiber")
+    if switch_to == 0 { return }
+    rt_store_u64(s, FS_TSAN_CURRENT, rt_dlsym_optional(all, "__tsan_get_current_fiber"))
+    rt_store_u64(s, FS_TSAN_CREATE, rt_dlsym_optional(all, "__tsan_create_fiber"))
+    rt_store_u64(s, FS_TSAN_DESTROY, rt_dlsym_optional(all, "__tsan_destroy_fiber"))
+    rt_store_u64(s, FS_TSAN, switch_to)
+}
+
+priv shareable extern service FiberSys {
+    fn getcontext(ctx: u64) -> i32 = "getcontext";
+    fn makecontext(ctx: u64, entry: std.ffi.CFn<fn() -> ()>, args: i32) = "makecontext";
+    fn setcontext(ctx: u64) -> i32 = "setcontext";
+    fn save(registers: u64) -> i32 = "_setjmp";
+    fn restore(registers: u64, result: i32) = "_longjmp";
+    @c_symbol("blood_rt_fiber_entry") fn entry() -> std.ffi.CFn<fn() -> ()>;
+    @c_symbol("blood_rt_fiber_hook") fn hook() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_fiber_thread") fn thread() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_fiber_monitor") fn monitor() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_rt_fiber_helper") fn helper() -> std.ffi.CFn<u64>;
+}
+
+/// The kernel queue, with addresses in place of `kevent64_s` and `timespec`.
+@target(os: "macos")
+priv shareable extern service FiberQueueSys {
+    fn kqueue() -> i32 = "kqueue";
+    fn kevent64(kq: i32, changes: u64, nchanges: i32, events: u64, nevents: i32, flags: u32, timeout: u64) -> i32 = "kevent64";
+}
+
+priv fn fiber_stop(why: str) {
+    let text = "fibers: $why\n"
+    let _ = provide { RtDiag } { RtDiag.write(2, std.bytes.of_str(text)) }
+    rt_trap(TRAP_REQUIRES_VIOLATION, 0u64)
+}
+
+/// The words of [[RtTls]] that belong to a task. The others describe the thread: its free lists, its place
+/// in the pool, and its profile.
+priv const FIBER_TLS_WORDS: u64 = 24
+/// `std.hot.TLS_HELD_HOT_LEASE`, and `TLS_HOT_LEASE_UNWIND_ABI` after it. These are numbers because Blood's
+/// tests build a smaller `std` without `std.hot`.
+priv const FIBER_TLS_HOT: u64 = 264
+priv fn fiber_tls_word(i: u64) -> u64 {
+    if i < 6 { return TLS_POOL_RUN_HEAD + i * 8 }
+    if i < 12 { return TLS_CANCEL_WAIT + (i - 6) * 8 }
+    match i {
+        12 => TLS_UNWIND_CLEANUP_HEAD,
+        13 => TLS_NATIVE_JOIN_LIVE,
+        14 => TLS_NATIVE_JOIN_CELL,
+        15 => TLS_POLL_CANCEL_WAKE,
+        16 => FIBER_TLS_HOT,
+        17 => FIBER_TLS_HOT + 8,
+        18 => TLS_MASK_DEPTH,
+        19 => TLS_CONT_STATE,
+        20 => TLS_JOB_ID,
+        21 => TLS_CONT_END,
+        22 => TLS_STEPS_RESERVE,
+        _ => TLS_CONTRACT_STEPS,
+    }
+}
+
+@overflow(wrap)
+priv fn fiber_state_save(f: u64) {
+    rt_store_u64(f, FB_STATE + 0, rt_state_get(STATE_ARENA_BASE))
+    rt_store_u64(f, FB_STATE + 8, rt_state_get(STATE_ARENA_WM))
+    rt_store_u64(f, FB_STATE + 16, rt_state_get(STATE_ARENA_DROPS))
+    rt_store_u64(f, FB_STATE + 24, rt_state_get(STATE_HEAP_ALLOCS))
+    rt_store_u64(f, FB_STATE + 32, rt_state_get(STATE_HEAP_DEADLINE))
+    rt_store_u64(f, FB_STATE + 40, rt_state_get(STATE_HEAP_BYTES))
+    rt_store_u64(f, FB_STATE + 48, rt_state_get(STATE_BUFFER_COPIES))
+    rt_store_u64(f, FB_STATE + 56, rt_state_get(STATE_COPY_DEADLINE))
+    rt_store_u64(f, FB_STATE + 64, rt_state_get(STATE_ACTIVE_SCOPE))
+    // Nothing pauses here, so one lookup of the address is enough.
+    let tls = rt_tls_addr<RtTls>()
+    for i in 0u64..FIBER_TLS_WORDS { rt_store_u64(f, FB_TLS + i * 8, rt_load_u64(tls, fiber_tls_word(i))) }
+}
+
+@overflow(wrap)
+priv fn fiber_state_load(f: u64) {
+    rt_state_set(STATE_ARENA_BASE, rt_load_u64(f, FB_STATE + 0))
+    rt_state_set(STATE_ARENA_WM, rt_load_u64(f, FB_STATE + 8))
+    rt_state_set(STATE_ARENA_DROPS, rt_load_u64(f, FB_STATE + 16))
+    rt_state_set(STATE_HEAP_ALLOCS, rt_load_u64(f, FB_STATE + 24))
+    rt_state_set(STATE_HEAP_DEADLINE, rt_load_u64(f, FB_STATE + 32))
+    rt_state_set(STATE_HEAP_BYTES, rt_load_u64(f, FB_STATE + 40))
+    rt_state_set(STATE_BUFFER_COPIES, rt_load_u64(f, FB_STATE + 48))
+    rt_state_set(STATE_COPY_DEADLINE, rt_load_u64(f, FB_STATE + 56))
+    rt_state_set(STATE_ACTIVE_SCOPE, rt_load_u64(f, FB_STATE + 64))
+    let tls = rt_tls_addr<RtTls>()
+    for i in 0u64..FIBER_TLS_WORDS { rt_store_u64(tls, fiber_tls_word(i), rt_load_u64(f, FB_TLS + i * 8)) }
+}
+
+/// The state of a job that has not started: no arena, no counts and no limits.
+@overflow(wrap)
+priv fn fiber_state_init(f: u64) {
+    for i in 0u64..9 { rt_store_u64(f, FB_STATE + i * 8, if i == 4 || i == 7 { std.u64.MAX } else { 0u64 }) }
+    for i in 0u64..FIBER_TLS_WORDS { rt_store_u64(f, FB_TLS + i * 8, 0u64) }
+}
+
+/// This thread's fiber scheduler, or 0.
+@inline
+pub fn fiber_sched() -> u64 {
+    let s = det_sched_slot()
+    if s == 0 || rt_load_u64(s, FS_MAGIC) != FIBER_MAGIC { 0 } else { s }
+}
+
+/// What `Mutex` and scopes record as their owner in place of the thread, or 0 outside a fiber.
+@inline
+pub fn fiber_id() -> u64 {
+    let s = fiber_sched()
+    if s == 0 { return 0 }
+    let f = rt_load_u64(s, FS_CURRENT)
+    if f == s + FS_MAIN { 0 } else { f }
+}
+
+/// What the threads share, or 0 before the first scheduler starts.
+@inline
+pub fn fiber_team() -> u64 {
+    if std.perf.steps() != 0 { return 0 }
+    std.rt.atomic_load_at<u64>(root_at(ROOT_FIBER_TEAM), .Acquire)
+}
+
+/// How many tasks of [[std.tasks.FiberTasks]] may wait at once, as [[std.tasks.Tasks.carrier_limit]] reports it.
+/// Nothing enforces it. Each stack takes 1 MB of addresses, so this many take 64 GB.
+pub const FIBER_LIMIT: u64 = 65536
+
+/// How many threads can run fibers: `BLOOD_THREADS`, or the number of CPUs.
+pub fn fiber_width() -> u64 {
+    let _ = rt_sanitize_flags()
+    let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
+    let width = if limit != 0 { limit } else { cpu_count() }
+    if width > 64 { 64 } else { width }
+}
+
+/// Starts a scheduler if this thread has none, and counts a scope that needs it.
+pub fn fiber_enter() {
+    if fiber_sched() == 0 {
+        if det_sched_slot() != 0 { fiber_stop("this thread already has another scheduler") }
+        let s = fiber_sched_new(0)
+        tls_set(TLS_DET_SCHED, s)
+        fiber_be_watched(s)
+    }
+    let _ = det_sched_dispatch(FIBER_OP_ENTER, fiber_sched(), 0, 0, 0)
+}
+
+/// Makes a scheduler, or takes one that a thread has left. Its memory stays mapped, because another thread can
+/// still look at its queue or wake it when it is no longer in use.
+@overflow(wrap)
+priv fn fiber_sched_new(worker: u64) -> u64 {
+    let hook = provide { FiberSys } { std.ffi.CFn.raw(FiberSys.hook()) }
+    let team = fiber_team()
+    if team == 0 { team = fiber_team_new(hook) }
+    fiber_lock(team + TM_LOCK)
+    let s = rt_load_u64(team, TM_SPARE)
+    if s != 0 { rt_store_u64(team, TM_SPARE, rt_load_u64(s, FS_SPARE)) } else {
+        s = provide { RtSys } { RtSys.mmap(0, FS_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) }
+        if s == MAP_FAILED { fiber_stop("no memory for a scheduler") }
+        let index = rt_load_u64(team, TM_COUNT)
+        if index >= TEAM_MAX { fiber_stop("too many threads with fibers") }
+        rt_store_u64(s, FS_INDEX, index)
+        std.rt.atomic_store_at<u64>(team + TM_COUNT, index + 1, .Release)
+        rt_store_u64(s, DET_TLS_HOOK_FP, hook)
+        rt_store_u64(s, DET_TLS_RT_PTR, s)
+        rt_store_u64(s, FS_MAGIC, FIBER_MAGIC)
+        rt_store_u64(s, FS_MAIN + FB_OWNER, s)
+        fiber_find_tsan(s)
+    }
+    rt_store_u64(s, FS_CURRENT, s + FS_MAIN)
+    std.rt.atomic_store_at<u64>(s + FS_WORKER, worker, .Relaxed)
+    rt_store_u64(s, FS_SCOPES, worker)
+    std.rt.atomic_store_at<u64>(team + TM_TABLE + rt_load_u64(s, FS_INDEX) * 8, s, .Release)
+    fiber_unlock(team + TM_LOCK)
+    s
+}
+
+/// Makes what the threads share. The address appears in [[ROOT_FIBER_TEAM]] when everything in it is ready.
+@overflow(wrap)
+priv fn fiber_team_new(hook: u64) -> u64 {
+    let alone = !host_multi_threaded()
+    let team = provide { RtSys } { RtSys.mmap(0, TM_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) }
+    if team == MAP_FAILED { fiber_stop("no memory for the schedulers") }
+    rt_store_u64(team, DET_TLS_HOOK_FP, hook)
+    rt_store_u64(team, DET_TLS_RT_PTR, team)
+    rt_store_u64(team, TM_WIDTH, fiber_width())
+    rt_store_u64(team, TM_ALONE, if alone { 1 } else { 0 })
+    let (first, won) = std.rt.atomic_cas_at<u64>(root_at(ROOT_FIBER_TEAM), 0, team, .SeqCst, .Acquire)
+    if won { return team }
+    let _ = provide { RtSys } { RtSys.munmap(team, TM_BYTES) }
+    first
+}
+
+/// The scheduler at place `i`, or 0.
+@overflow(wrap)
+priv fn fiber_sched_at(team: u64, i: u64) -> u64 { std.rt.atomic_load_at<u64>(team + TM_TABLE + i * 8, .Acquire) }
+
+// A lock for a few instructions: 0 when free, 1 when held, 2 when a thread may wait for it.
+@overflow(wrap)
+priv fn fiber_lock(at: u64) {
+    for _ in 0u64..100 {
+        let (_, won) = std.rt.atomic_cas_at<u32>(at, 0, 1, .Acquire, .Relaxed)
+        if won { return }
+        spin_loop_hint()
+    }
+    while std.rt.atomic_swap_at<u32>(at, 2, .Acquire) != 0 { std.rt.park_u32_raw(at, 2) }
+}
+priv fn fiber_unlock(at: u64) { if std.rt.atomic_swap_at<u32>(at, 0, .Release) == 2 { std.rt.wake_one_u32_raw(at) } }
+
+/// Ends a scope counted by [[fiber_enter]]. The last one ends the scheduler.
+pub fn fiber_leave() { let _ = det_sched_dispatch(FIBER_OP_LEAVE, fiber_sched(), 0, 0, 0) }
+
+/// Queues `code(env)` to run on a fiber and returns its id: `live` with a tag, as for the pool. `live` already counts
+/// the task. The `pay` bytes at `env` are copied, as the pool does.
+pub fn fiber_fork(live: u64, code: u64, env: u64, pay: u64) -> u64 {
+    let job = FiberJob { live, code, env, pay }
+    let _ = det_sched_dispatch(FIBER_OP_SPAWN, fiber_sched(), fiber_job_addr(job), 0, 0)
+    live | TASK_ID_SCHED_FIBER
+}
+
+@repr(C) @interior_mut
+priv struct FiberJob { live: u64, code: u64, env: u64, pay: u64 }
+priv fn fiber_job_addr(job: FiberJob) -> u64 = @intrinsic("atomic_addr");
+
+/// Waits until the task with the result box `cell` is done, or for every task in `live` when `cell` is 0.
+pub fn fiber_wait_end(live: u64, cell: u64) { let _ = det_sched_dispatch(FIBER_OP_JOIN, fiber_sched(), live, cell, 0) }
+
+/// Ends the program when the code that trapped is a task: its trap would be caught on another stack.
+pub fn fiber_check_trap() { if fiber_id() != 0 { fiber_stop("a task trapped") } }
+
+/// Ends what a caught trap leaves open: waits for the tasks in `live` if they are fibers. With `live` 0, ends the
+/// scheduler, whose scopes are gone.
+pub fn fiber_unwind(live: u64) { let _ = det_sched_dispatch(FIBER_OP_UNWIND, fiber_sched(), live, 0, 0) }
+
+/// Lets the other ready fibers run.
+pub fn fiber_yield_now() { let _ = det_sched_dispatch(DET_OP_YIELD, fiber_sched(), 0, 0, 0) }
+
+/// Pauses the running fiber until descriptor `fd` may be ready to read, or to write with `writes`, or for at
+/// most `timeout_ns` (`std.u64.MAX` for no limit). It can return early, so callers ask the kernel again. Call
+/// it only while [[fiber_sched]] is not 0.
+pub fn fiber_wait_fd(fd: i32, writes: bool, timeout_ns: u64) {
+    if fd < 0 || timeout_ns == 0 { return }
+    let _ = det_sched_dispatch(FIBER_OP_WAIT_FD, fiber_sched(), fd.to_u64(), if writes { 1 } else { 0 }, timeout_ns)
+}
+
+/// [[fiber_wait_fd]] that also ends when another thread or fiber wakes the 32-bit word at `word`, which is 0 until
+/// then. It returns at once when the word is not 0.
+pub fn fiber_wait_fd_or(fd: i32, writes: bool, timeout_ns: u64, word: u64) {
+    if fd < 0 || timeout_ns == 0 { return }
+    let _ = det_sched_dispatch(FIBER_OP_WAIT_FD, fiber_sched(), fd.to_u64(), word | (if writes { 1 } else { 0 }), timeout_ns)
+}
+
+/// Pauses the running fiber for `ns`. Call it only while [[fiber_sched]] is not 0.
+pub fn fiber_sleep(ns: u64) {
+    if ns != 0 { let _ = det_sched_dispatch(FIBER_OP_WAIT_FD, fiber_sched(), FIBER_NO_FD, 0, ns) }
+}
+
+/// Every operation. `signal_safe` because Blood saves the arena position around other functions called
+/// through an address, and restores it on return. That would undo the exchange in [[fiber_switch]].
+@c_fn("blood_rt_fiber_hook", signal_safe: true)
+@overflow(wrap)
+pub fn fiber_hook(op: u64, s: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    if op == DET_OP_PARK { fiber_park(s, a0, a1.to_u32(), std.u64.MAX); return 1 }
+    if op == DET_OP_PARK_TIMEOUT { fiber_park(s, a0, a1.to_u32(), a2); return 1 }
+    // For a wake, `s` is what all threads share.
+    if op == DET_OP_WAKE_ONE { return if a1 == 0 { fiber_wake(s, a0, 1, false) } else { fiber_wake_any(s, a0) } }
+    if op == DET_OP_WAKE_ALL { return fiber_wake(s, a0, std.u64.MAX, false) }
+    if op == DET_OP_YIELD {
+        let f = rt_load_u64(s, FS_CURRENT)
+        fiber_push(s + FS_READY, f)
+        fiber_run_next(s, f)
+        return 1
+    }
+    if op == FIBER_OP_SLICE { fiber_slice(s); return 1 }
+    if op == FIBER_OP_SPAWN { fiber_queue_job(s, a0); return 1 }
+    if op == FIBER_OP_JOIN { fiber_join_on(s, a0, a1); return 1 }
+    if op == FIBER_OP_WAIT_FD { fiber_wait_fd_on(s, a0, a1, a2); return 1 }
+    if op == FIBER_OP_LEND { fiber_lend(s, a0, a1); return 1 }
+    if op == FIBER_OP_UNWIND {
+        if a0 != 0 {
+            let caught = fiber_caught(a0)
+            while std.rt.atomic_load_at<u64>(caught, .Acquire) != 0 && !fiber_join_done(a0, 0) {
+                fiber_park(s, a0, std.rt.atomic_load_at<u32>(a0, .Acquire), FIBER_RETRY_NS)
+            }
+        } else if rt_load_u64(s, FS_CURRENT) == s + FS_MAIN {
+            rt_store_u64(s, FS_SCOPES, 1)
+            fiber_leave_on(s)
+        }
+        return 1
+    }
+    if op == FIBER_OP_ENTER {
+        // A fiber can end its scope on another thread. Its thread's scheduler stays without that count.
+        if rt_load_u64(s, FS_CURRENT) == s + FS_MAIN { rt_store_u64(s, FS_SCOPES, rt_load_u64(s, FS_SCOPES) + 1) }
+        return 1
+    }
+    if op == FIBER_OP_LEAVE { fiber_leave_on(s); return 1 }
+    0
+}
+
+// Lists: two words, the first and last fiber.
+@overflow(wrap)
+priv fn fiber_push(list: u64, f: u64) {
+    let last = rt_load_u64(list, 8)
+    rt_store_u64(f, FB_LIST, list)
+    rt_store_u64(f, FB_NEXT, 0)
+    rt_store_u64(f, FB_PREV, last)
+    if last == 0 { rt_store_u64(list, 0, f) } else { rt_store_u64(last, FB_NEXT, f) }
+    rt_store_u64(list, 8, f)
+}
+
+@overflow(wrap)
+priv fn fiber_remove(f: u64) {
+    let list = rt_load_u64(f, FB_LIST)
+    let next = rt_load_u64(f, FB_NEXT)
+    let prev = rt_load_u64(f, FB_PREV)
+    if prev == 0 { rt_store_u64(list, 0, next) } else { rt_store_u64(prev, FB_NEXT, next) }
+    if next == 0 { rt_store_u64(list, 8, prev) } else { rt_store_u64(next, FB_PREV, prev) }
+    rt_store_u64(f, FB_LIST, 0)
+}
+
+/// The list for this scheduler's fibers that wait on `addr`, a key. Different keys can share one.
+@overflow(wrap)
+priv fn fiber_list(s: u64, addr: u64) -> u64 {
+    let h = (addr >> 2) * 0x9E3779B97F4A7C15
+    s + FS_LISTS + (h >> 48) % FIBER_LISTS * 16
+}
+
+// Timers.
+@overflow(wrap)
+priv fn fiber_place(s: u64, slot: u64, f: u64) {
+    rt_store_u64(s, FS_TIMERS + slot * 8, f)
+    rt_store_u64(f, FB_SLOT, slot)
+}
+
+@overflow(wrap)
+priv fn fiber_timer_at(s: u64, slot: u64) -> u64 { rt_load_u64(rt_load_u64(s, FS_TIMERS + slot * 8), FB_WAKE_AT) }
+
+/// Puts `f` in `slot` or, to keep the order, further up or down.
+@overflow(wrap)
+priv fn fiber_settle(s: u64, f: u64, slot: u64) {
+    let at = rt_load_u64(f, FB_WAKE_AT)
+    let i = slot
+    while i > 1 && fiber_timer_at(s, i / 2) > at {
+        fiber_place(s, i, rt_load_u64(s, FS_TIMERS + i / 2 * 8))
+        i = i / 2
+    }
+    let timed = rt_load_u64(s, FS_TIMED)
+    while i * 2 <= timed {
+        let c = i * 2
+        if c < timed && fiber_timer_at(s, c + 1) < fiber_timer_at(s, c) { c = c + 1 }
+        if fiber_timer_at(s, c) >= at { break }
+        fiber_place(s, i, rt_load_u64(s, FS_TIMERS + c * 8))
+        i = c
+    }
+    fiber_place(s, i, f)
+}
+
+@overflow(wrap)
+priv fn fiber_timer_set(s: u64, f: u64, at: u64) {
+    let timed = rt_load_u64(s, FS_TIMED) + 1
+    rt_store_u64(f, FB_WAKE_AT, at)
+    fiber_place(s, timed, f)
+    rt_store_u64(s, FS_TIMED, timed)
+    fiber_settle(s, f, timed)
+}
+
+@overflow(wrap)
+priv fn fiber_timer_clear(s: u64, f: u64) {
+    let slot = rt_load_u64(f, FB_SLOT)
+    if slot == 0 { return }
+    let timed = rt_load_u64(s, FS_TIMED)
+    let last = rt_load_u64(s, FS_TIMERS + timed * 8)
+    rt_store_u64(s, FS_TIMED, timed - 1)
+    rt_store_u64(f, FB_SLOT, 0)
+    if last != f { fiber_settle(s, last, slot) }
+}
+
+/// Lets `f`, a fiber of this scheduler that is in no list any more, run.
+@overflow(wrap)
+priv fn fiber_ready(s: u64, f: u64) {
+    fiber_timer_clear(s, f)
+    std.rt.atomic_store_at<u64>(s + FS_WAITING, rt_load_u64(s, FS_WAITING) - 1, .Relaxed)
+    fiber_push(s + FS_READY, f)
+}
+
+@overflow(wrap)
+priv fn fiber_expire(s: u64) {
+    let now = std.rt.monotonic_ns()
+    while rt_load_u64(s, FS_TIMED) > 0 {
+        let f = rt_load_u64(s, FS_TIMERS + 8)
+        if rt_load_u64(f, FB_WAKE_AT) > now { return }
+        let addr = rt_load_u64(f, FB_ADDR)
+        if addr & FIBER_FD_TAG != 0 { fiber_remove(f); fiber_ready(s, f); continue }
+        let list = fiber_team_list(fiber_team(), addr)
+        fiber_lock(list)
+        let waits = rt_load_u64(f, FB_LIST) != 0
+        if waits { fiber_leave_list(list, f) }
+        fiber_unlock(list)
+        // Another thread has woken it already when it does not wait, and it is in the mailbox or about to be.
+        if waits { fiber_ready(s, f) } else { fiber_timer_clear(s, f) }
+    }
+}
+
+/// The list for fibers of any thread that wait on `addr`.
+@overflow(wrap)
+priv fn fiber_team_list(team: u64, addr: u64) -> u64 {
+    team + TM_LISTS + (((addr >> 2) * 0x9E3779B97F4A7C15) >> 48) % TEAM_LISTS * TEAM_LIST_BYTES
+}
+
+/// Takes `f` out of `list`. Call it with the list locked.
+@overflow(wrap)
+priv fn fiber_leave_list(list: u64, f: u64) {
+    fiber_remove(f)
+    std.rt.atomic_store_at<u64>(list + TL_COUNT, rt_load_u64(list, TL_COUNT) - 1, .Relaxed)
+}
+
+/// Pauses the running fiber while the `u32` at `addr` is `expected`, until a wake on `addr` or for at most
+/// `timeout_ns`. Callers look at the word again, so a wake for another reason does no harm.
+///
+/// A thread that wakes changes the word first and then looks at the count of the list. This raises the count
+/// first and then looks at the word. So at least one of them sees what the other did, and no wake is missed.
+@overflow(wrap)
+priv fn fiber_park(s: u64, addr: u64, expected: u32, timeout_ns: u64) {
+    if std.rt.atomic_load_at<u32>(addr, .SeqCst) != expected { return }
+    let f = rt_load_u64(s, FS_CURRENT)
+    let list = fiber_team_list(fiber_team(), addr)
+    rt_store_u64(f, FB_ADDR, addr)
+    fiber_lock(list)
+    std.rt.atomic_store_at<u64>(list + TL_COUNT, rt_load_u64(list, TL_COUNT) + 1, .SeqCst)
+    std.sync.fence(.SeqCst)
+    fiber_push(list + TL_FIBERS, f)
+    let changed = std.rt.atomic_load_at<u32>(addr, .SeqCst) != expected
+    if changed { fiber_leave_list(list, f) }
+    fiber_unlock(list)
+    if !changed { fiber_pause(s, f, timeout_ns) }
+}
+
+/// Pauses the running fiber until something wakes `key` on this thread, or for at most `timeout_ns`.
+@overflow(wrap)
+priv fn fiber_pause_on(s: u64, key: u64, timeout_ns: u64) {
+    let f = rt_load_u64(s, FS_CURRENT)
+    rt_store_u64(f, FB_ADDR, key)
+    fiber_push(fiber_list(s, key), f)
+    fiber_pause(s, f, timeout_ns)
+}
+
+/// Pauses `f`, the running fiber, which is in the list it waits in. Another thread can have woken it by now.
+/// Then it is in the mailbox, which only this thread empties.
+@overflow(wrap)
+priv fn fiber_pause(s: u64, f: u64, timeout_ns: u64) {
+    if timeout_ns != std.u64.MAX { fiber_timer_set(s, f, std.rt.monotonic_ns().saturating_add(timeout_ns)) }
+    std.rt.atomic_store_at<u64>(s + FS_WAITING, rt_load_u64(s, FS_WAITING) + 1, .Relaxed)
+    fiber_run_next(s, f)
+}
+
+/// Call this before a `poll` of `fd` alone for input, or a wait on the kernel queue `fd`, that may take `ms`
+/// milliseconds, or any time when `ms` is negative. On a fiber it does the waiting and returns 0, so that the
+/// call that follows only looks. Elsewhere it returns `ms`.
+pub fn fiber_wait_first(fd: i32, ms: i32) -> i32 {
+    if ms == 0 || fd < 0 || fiber_sched() == 0 { return ms }
+    fiber_wait_fd(fd, false, if ms < 0 { std.u64.MAX } else { ms.to_u64() * 1000000 })
+    0
+}
+
+/// [[fiber_wait_fd]] and [[fiber_sleep]]. Fibers that wait for the same descriptor and direction share one entry
+/// in the queue, and all of them wake. An entry answers once, and at once when the descriptor is ready already.
+@overflow(wrap)
+priv fn fiber_wait_fd_on(s: u64, fd: u64, how: u64, timeout_ns: u64) {
+    // The address of a word is a multiple of 4, so its lowest bit is free for the direction.
+    let writes = how & 1
+    let word = how - writes
+    let key = FIBER_FD_TAG | (fd * 2 + writes)
+    if fd == FIBER_NO_FD { fiber_pause_on(s, key, timeout_ns); return }
+    if !fiber_watch(s, fd, writes, key) {
+        fiber_pause_on(s, FIBER_FD_TAG | FIBER_NO_FD, if timeout_ns < FIBER_RETRY_NS { timeout_ns } else { FIBER_RETRY_NS })
+        return
+    }
+    rt_store_u64(s, FS_WATCHING, rt_load_u64(s, FS_WATCHING) + 1)
+    if word == 0 {
+        fiber_pause_on(s, key, timeout_ns)
+    } else {
+        // It waits for the word, where any thread can wake it. Its entry leads this thread to it from the descriptor.
+        let entry = rt_load_u64(s, FS_CURRENT) + FB_ENTRY
+        rt_store_u64(entry, FB_ADDR, key)
+        fiber_push(fiber_list(s, key), entry)
+        fiber_park(s, word, 0, timeout_ns)
+        if rt_load_u64(entry, FB_LIST) != 0 { fiber_remove(entry) }
+    }
+    rt_store_u64(s, FS_WATCHING, rt_load_u64(s, FS_WATCHING) - 1)
+}
+
+/// Asks the kernel queue to report `fd` once under `key`. False when it cannot.
+@overflow(wrap)
+priv fn fiber_watch(s: u64, fd: u64, writes: u64, key: u64) -> bool {
+    if std.os.target_os() != 1u8 { return false }
+    provide { FiberQueueSys } {
+        if rt_load_u64(s, FS_QUEUE) == 0 {
+            let opened = FiberQueueSys.kqueue()
+            if opened < 0 { return false }
+            // An event that other threads trigger (EVFILT_USER, with EV_ADD and EV_CLEAR).
+            let event = FiberEvent { ident: 0, filter: 0x21FFF6, data: 0, key: FIBER_WAKE_KEY, ext0: 0, ext1: 0 }
+            if FiberQueueSys.kevent64(opened, fiber_event_addr(event), 1, 0, 0, 0, 0) < 0 { return false }
+            rt_store_u64(s, FS_QUEUE, opened.to_u64() + 1)
+        }
+        // A `kevent64_s`: the descriptor; the filter (-1 to read, -2 to write) with the flags EV_ADD and
+        // EV_ONESHOT; no data; the key.
+        let at = s + FS_EVENTS
+        rt_store_u64(at, 0, fd)
+        rt_store_u64(at, 8, (0xFFFF - writes) | 0x110000)
+        rt_store_u64(at, 16, 0)
+        rt_store_u64(at, 24, key)
+        rt_store_u64(at, 32, 0)
+        rt_store_u64(at, 40, 0)
+        FiberQueueSys.kevent64((rt_load_u64(s, FS_QUEUE) - 1).to_i32(), at, 1, 0, 0, 0, 0) >= 0
+    }
+}
+
+/// Asks the kernel queue which descriptors are ready and wakes their fibers. With nothing ready, the thread
+/// waits in the kernel for at most `timeout_ns`.
+@overflow(wrap)
+priv fn fiber_look(s: u64, timeout_ns: u64) {
+    if std.os.target_os() != 1u8 { return }
+    let limit = if timeout_ns == std.u64.MAX { 0 } else { s + FS_LIMIT }
+    rt_store_u64(s, FS_LIMIT, timeout_ns / 1000000000)
+    rt_store_u64(s, FS_LIMIT + 8, timeout_ns % 1000000000)
+    let queue = (rt_load_u64(s, FS_QUEUE) - 1).to_i32()
+    let got = provide { FiberQueueSys } { FiberQueueSys.kevent64(queue, 0, 0, s + FS_EVENTS, FIBER_EVENTS.to_i32(), 0, limit) }
+    rt_store_u64(s, FS_LOOKED, std.rt.monotonic_ns())
+    if got <= 0 { return }
+    for i in 0u64..got.to_u64() {
+        let key = rt_load_u64(s, FS_EVENTS + i * FIBER_EVENT_BYTES + 24)
+        let f = rt_load_u64(fiber_list(s, key), 0)
+        while f != 0 {
+            let next = rt_load_u64(f, FB_NEXT)
+            if rt_load_u64(f, FB_ADDR) == key {
+                fiber_remove(f)
+                // A record is aligned to its size, and an entry is inside one.
+                if f % FIBER_RECORD == 0 { fiber_ready(s, f) } else { fiber_end_park(s, f - FB_ENTRY) }
+            }
+            f = next
+        }
+    }
+}
+
+/// Lets `f`, a fiber of this thread that waited for an address, continue without a wake. Something else can have
+/// woken it already. Then it is in the mailbox, about to be, or in the list of ready fibers.
+@overflow(wrap)
+priv fn fiber_end_park(s: u64, f: u64) {
+    let list = fiber_team_list(fiber_team(), rt_load_u64(f, FB_ADDR))
+    fiber_lock(list)
+    let waits = rt_load_u64(f, FB_LIST) == list + TL_FIBERS
+    if waits { fiber_leave_list(list, f) }
+    fiber_unlock(list)
+    if waits { fiber_ready(s, f) }
+}
+
+/// A `kevent64_s`.
+@repr(C) @interior_mut
+priv struct FiberEvent { ident: u64, filter: u64, data: u64, key: u64, ext0: u64, ext1: u64 }
+priv fn fiber_event_addr(event: FiberEvent) -> u64 = @intrinsic("atomic_addr");
+
+/// Wakes up to `most` fibers that wait on `addr`, the longest waiting first, and returns how many. Any thread
+/// can call it. With `joins`, `addr` is a live word in which a task has just ended, and a fiber that joins
+/// another task keeps waiting. So joining tasks one by one costs one switch for each. The caller has changed the
+/// word at `addr` and passed a fence ([[fiber_park]]).
+@overflow(wrap)
+priv fn fiber_wake(team: u64, addr: u64, most: u64, joins: bool) -> u64 {
+    let list = fiber_team_list(team, addr)
+    if std.rt.atomic_load_at<u64>(list + TL_COUNT, .SeqCst) == 0 { return 0 }
+    let woken = 0u64
+    let first = 0u64
+    let last = 0u64
+    fiber_lock(list)
+    let f = rt_load_u64(list, TL_FIBERS)
+    while f != 0 && woken < most {
+        let next = rt_load_u64(f, FB_NEXT)
+        if rt_load_u64(f, FB_ADDR) == addr {
+            let join = if joins { rt_load_u64(f, FB_JOIN) } else { 0 }
+            if join == 0 || fiber_join_done(addr, if join == FIBER_JOIN_ALL { 0 } else { join }) {
+                fiber_leave_list(list, f)
+                rt_store_u64(f, FB_NEXT, 0)
+                if last == 0 { first = f } else { rt_store_u64(last, FB_NEXT, f) }
+                last = f
+                woken = woken + 1
+            }
+        }
+        f = next
+    }
+    fiber_unlock(list)
+    let me = fiber_sched()
+    while first != 0 {
+        let next = rt_load_u64(first, FB_NEXT)
+        fiber_continue(me, first)
+        first = next
+    }
+    woken
+}
+
+/// Wakes one of the fibers that wait on `addr`, when any of them will do: one whose thread has nothing to run, or
+/// else the least. Among equals it is the one that began to wait last, whose stack is most likely still in the
+/// cache. So with more workers than work, the same few are used again. A fiber can be passed over without limit,
+/// so this is only for waits like that of a channel's receivers, where another one can do the work as well.
+@overflow(wrap)
+priv fn fiber_wake_any(team: u64, addr: u64) -> u64 {
+    let list = fiber_team_list(team, addr)
+    if std.rt.atomic_load_at<u64>(list + TL_COUNT, .SeqCst) == 0 { return 0 }
+    let best = 0u64
+    let least = std.u64.MAX
+    fiber_lock(list)
+    let f = rt_load_u64(list, TL_FIBERS + 8)
+    let search = std.rt.atomic_load_at<u64>(team + TM_IDLE, .Relaxed) != 0
+    let left = if search { FIBER_CHOICES } else if std.rt.atomic_load_at<u64>(team + TM_COUNT, .Relaxed) == 1 { 1 } else { FIBER_FEW }
+    while f != 0 && left > 0 && least > 0 {
+        if rt_load_u64(f, FB_ADDR) == addr {
+            let load = fiber_load(rt_load_u64(f, FB_OWNER))
+            if load < least { best = f; least = load }
+            left = left - 1
+        }
+        f = rt_load_u64(f, FB_PREV)
+    }
+    // A thread sleeps, but none of these fibers is on it. The next wake begins with `f`, which was not looked at.
+    if search && f != 0 && least > 0 { fiber_turn_list(list + TL_FIBERS, f) }
+    if best != 0 { fiber_leave_list(list, best) }
+    fiber_unlock(list)
+    if best == 0 { return 0 }
+    fiber_continue(fiber_sched(), best)
+    1
+}
+
+/// Moves all fibers after `f` to the start of `list`, so that `f` is the last one.
+@overflow(wrap)
+priv fn fiber_turn_list(list: u64, f: u64) {
+    let from = rt_load_u64(f, FB_NEXT)
+    if from == 0 { return }
+    let first = rt_load_u64(list, 0)
+    let last = rt_load_u64(list, 8)
+    rt_store_u64(last, FB_NEXT, first)
+    rt_store_u64(first, FB_PREV, last)
+    rt_store_u64(from, FB_PREV, 0)
+    rt_store_u64(f, FB_NEXT, 0)
+    rt_store_u64(list, 0, from)
+    rt_store_u64(list, 8, f)
+}
+
+/// About how many fibers `s`'s thread has to run, with the one that runs now. Any thread can ask.
+@overflow(wrap)
+priv fn fiber_load(s: u64) -> u64 {
+    let waiting = std.rt.atomic_load_at<u64>(s + FS_WAITING, .Relaxed)
+    // The code that opened the first scope is not a job, but can wait like one.
+    let own = if rt_load_u64(s, FS_WORKER) == 0 { 1 } else { 0 }
+    let all = std.rt.atomic_load_at<u64>(s + FS_LIVE, .Relaxed) + own + std.rt.atomic_load_at<u64>(s + FS_COMING, .Relaxed)
+    if all > waiting { all - waiting } else { 0 }
+}
+
+/// Lets `f` run on its own thread. `me` is this thread's scheduler, or 0.
+@overflow(wrap)
+priv fn fiber_continue(me: u64, f: u64) {
+    let owner = rt_load_u64(f, FB_OWNER)
+    if owner == me { fiber_ready(me, f); return }
+    fiber_mail(owner, f)
+}
+
+/// Puts `f` in the mailbox of `owner`, another thread's scheduler.
+@overflow(wrap)
+priv fn fiber_mail(owner: u64, f: u64) {
+    let mail = owner + FS_MAIL
+    let _ = std.rt.atomic_fetch_add_at<u64>(owner + FS_COMING, 1, .Relaxed)
+    loop {
+        let head = std.rt.atomic_load_at<u64>(mail, .Relaxed)
+        rt_store_u64(f, FB_NEXT, head)
+        let (_, won) = std.rt.atomic_cas_at<u64>(mail, head, f, .SeqCst, .Relaxed)
+        if won { break }
+    }
+    fiber_kick(owner)
+}
+
+/// Makes the fibers in the mailbox ready, in the order in which they were woken.
+@overflow(wrap)
+priv fn fiber_open_mail(s: u64) {
+    let f = std.rt.atomic_swap_at<u64>(s + FS_MAIL, 0, .Acquire)
+    let first = 0u64
+    let count = 0u64
+    while f != 0 {
+        let next = rt_load_u64(f, FB_NEXT)
+        rt_store_u64(f, FB_NEXT, first)
+        first = f
+        f = next
+        count = count + 1
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u64>(s + FS_COMING, count, .Relaxed)
+    while first != 0 {
+        let next = rt_load_u64(first, FB_NEXT)
+        if rt_load_u64(first, FB_MOVES) != 0 {
+            // It was not waiting. It is this thread's fiber from here on.
+            rt_store_u64(first, FB_MOVES, 0)
+            std.rt.atomic_store_at<u64>(s + FS_LIVE, rt_load_u64(s, FS_LIVE) + 1, .Relaxed)
+            fiber_push(s + FS_READY, first)
+        } else { fiber_ready(s, first) }
+        first = next
+    }
+}
+
+/// Ends the sleep of `s`'s thread. Its scheduler looks at its mailbox and the queues once more after it says that
+/// it sleeps, so this needs to do something only when it says so.
+@overflow(wrap)
+priv fn fiber_kick(s: u64) {
+    let how = std.rt.atomic_load_at<u32>(s + FS_SLEEP, .SeqCst)
+    if how == SLEEP_NO || how == SLEEP_ENDED { return }
+    let _ = std.rt.atomic_fetch_add_at<u64>(fiber_team() + TM_WAKES, 1, .SeqCst)
+    let was = std.rt.atomic_swap_at<u32>(s + FS_SLEEP, SLEEP_ENDED, .SeqCst)
+    if was == SLEEP_IN_QUEUE {
+        if std.os.target_os() != 1u8 { return }
+        // EVFILT_USER with NOTE_TRIGGER.
+        let event = FiberEvent { ident: 0, filter: (0x01000000 << 32) | 0xFFF6, data: 0, key: FIBER_WAKE_KEY, ext0: 0, ext1: 0 }
+        let queue = (rt_load_u64(s, FS_QUEUE) - 1).to_i32()
+        let _ = provide { FiberQueueSys } { FiberQueueSys.kevent64(queue, fiber_event_addr(event), 1, 0, 0, 0, 0) }
+    } else if was == SLEEP_UNTIL_WOKEN || was == SLEEP_WITH_LIMIT { std.rt.wake_one_u32_raw(s + FS_SLEEP) }
+}
+
+// Jobs.
+
+/// Copies the job at `job`, a [[FiberJob]], into the queue, and gets help for it.
+@overflow(wrap)
+priv fn fiber_queue_job(s: u64, job: u64) {
+    let pay = rt_load_u64(job, 24)
+    let j = cell_alloc(JB_ENV + pay)
+    if j == 0 { fiber_stop("no memory for a task") }
+    let live = rt_load_u64(job, 0)
+    let caught = if tls_get(std.sync.TLS_EXPORT_DEPTH) != 0 { 1u64 } else { 0u64 }
+    let current = rt_load_u64(s, FS_CURRENT)
+    let root = if current == s + FS_MAIN { s } else { rt_load_u64(rt_load_u64(current, FB_JOB), JB_ROOT) }
+    rt_store_u64(j, JB_LIVE, live)
+    rt_store_u64(j, JB_CODE, rt_load_u64(job, 8))
+    rt_store_u64(j, JB_ROOT, root)
+    rt_store_u64(j, JB_CAUGHT, caught)
+    rt_store_u64(j, JB_PAY, pay)
+    if pay != 0 { rt_memcpy(j + JB_ENV, 0, rt_load_u64(job, 16), 0, pay) }
+    if caught != 0 { let _ = std.rt.atomic_fetch_add_at<u64>(fiber_caught(live), 1, .SeqCst) }
+    fiber_lock(s + FS_JOBS_LOCK)
+    fiber_add_job(s, j)
+    fiber_unlock(s + FS_JOBS_LOCK)
+    fiber_get_help(s, root)
+}
+
+/// Adds a job as the newest. Call it with the queue locked.
+@overflow(wrap)
+priv fn fiber_add_job(s: u64, j: u64) {
+    let jobs = rt_load_u64(s, FS_JOBS)
+    if jobs >= FIBER_MAX { fiber_stop("too many tasks") }
+    if jobs == 0 { rt_store_u64(s, FS_JOBS_FROM, 0) }
+    rt_store_u64(s, FS_RING + (rt_load_u64(s, FS_JOBS_FROM) + jobs) % FIBER_MAX * 8, j)
+    std.rt.atomic_store_at<u64>(s + FS_JOBS, jobs + 1, .SeqCst)
+}
+
+/// Takes the oldest job of `s`. Call it with the queue locked and not empty.
+@overflow(wrap)
+priv fn fiber_oldest_job(s: u64) -> u64 {
+    let from = rt_load_u64(s, FS_JOBS_FROM)
+    rt_store_u64(s, FS_JOBS_FROM, from + 1)
+    std.rt.atomic_store_at<u64>(s + FS_JOBS, rt_load_u64(s, FS_JOBS) - 1, .SeqCst)
+    rt_load_u64(s, FS_RING + from % FIBER_MAX * 8)
+}
+
+/// A job from this thread's own queue, or 0.
+@overflow(wrap)
+priv fn fiber_own_job(s: u64, turns: u64) -> u64 {
+    if std.rt.atomic_load_at<u64>(s + FS_JOBS, .Relaxed) == 0 { return 0 }
+    fiber_lock(s + FS_JOBS_LOCK)
+    let jobs = rt_load_u64(s, FS_JOBS)
+    let j = 0u64
+    if jobs != 0 {
+        if turns % FIBER_OLDEST == 0 { j = fiber_oldest_job(s) } else {
+            j = rt_load_u64(s, FS_RING + (rt_load_u64(s, FS_JOBS_FROM) + jobs - 1) % FIBER_MAX * 8)
+            std.rt.atomic_store_at<u64>(s + FS_JOBS, jobs - 1, .SeqCst)
+        }
+    }
+    fiber_unlock(s + FS_JOBS_LOCK)
+    j
+}
+
+/// Takes jobs from another thread: the oldest half of its queue, up to `FIBER_TAKE`. Returns one of them and
+/// queues the others here, or returns 0. A thread that opened a scope takes only jobs inside that scope, one
+/// at a time, because it cannot leave while it runs a job.
+@overflow(wrap)
+priv fn fiber_steal(s: u64) -> u64 {
+    let team = fiber_team()
+    let count = std.rt.atomic_load_at<u64>(team + TM_COUNT, .Acquire)
+    let worker = rt_load_u64(s, FS_WORKER) != 0
+    let start = rt_load_u64(s, FS_STOLEN) + 1
+    rt_store_u64(s, FS_STOLEN, start)
+    for i in 0u64..count {
+        let from = fiber_sched_at(team, (start + i) % count)
+        if from == 0 || from == s || std.rt.atomic_load_at<u64>(from + FS_JOBS, .SeqCst) == 0 { continue }
+        fiber_lock(from + FS_JOBS_LOCK)
+        let jobs = rt_load_u64(from, FS_JOBS)
+        let take = if worker { let half = (jobs + 1) / 2; if half > FIBER_TAKE { FIBER_TAKE } else { half } }
+            else if jobs != 0 && rt_load_u64(rt_load_u64(from, FS_RING + rt_load_u64(from, FS_JOBS_FROM) % FIBER_MAX * 8), JB_ROOT) == s { 1 }
+            else { 0 }
+        if take != 0 && std.rt.atomic_load_at<u32>(s + FS_SLEEP, .Relaxed) != SLEEP_NO {
+            // This thread already said that it sleeps. It takes that back before the job leaves the queue, so that
+            // [[fiber_check_stuck]] never finds everyone asleep while a job is on its way.
+            let _ = std.rt.atomic_swap_at<u32>(s + FS_SLEEP, SLEEP_NO, .SeqCst)
+            let _ = std.rt.atomic_fetch_add_at<u64>(team + TM_WAKES, 1, .SeqCst)
+        }
+        for k in 0u64..take { rt_store_u64(s, FS_TAKEN + k * 8, fiber_oldest_job(from)) }
+        fiber_unlock(from + FS_JOBS_LOCK)
+        if take == 0 { continue }
+        if take > 1 {
+            fiber_lock(s + FS_JOBS_LOCK)
+            for k in 1u64..take { fiber_add_job(s, rt_load_u64(s, FS_TAKEN + k * 8)) }
+            fiber_unlock(s + FS_JOBS_LOCK)
+        }
+        return rt_load_u64(s, FS_TAKEN)
+    }
+    0
+}
+
+/// Has another thread look for jobs, unless one does already. This wakes a worker that sleeps or starts one, and
+/// wakes `root` when there is neither.
+@overflow(wrap)
+priv fn fiber_get_help(s: u64, root: u64) {
+    let team = fiber_team()
+    std.sync.fence(.SeqCst)
+    // One thread that looks is enough for a few jobs, and it calls the next one. A long queue calls one more for
+    // each `FIBER_MANY` jobs: tasks stay where they start, so the threads should be there early.
+    let jobs = std.rt.atomic_load_at<u64>(s + FS_JOBS, .Relaxed)
+    let many = jobs != 0 && jobs % FIBER_MANY == 0
+    if !many && std.rt.atomic_load_at<u64>(team + TM_HUNTING, .SeqCst) != 0 { return }
+    let idle = std.rt.atomic_load_at<u64>(team + TM_IDLE, .SeqCst)
+    if idle != 0 || std.rt.atomic_load_at<u64>(team + TM_WORKERS, .Relaxed) + 1 < rt_load_u64(team, TM_WIDTH) {
+        if many { let _ = std.rt.atomic_fetch_add_at<u64>(team + TM_HUNTING, 1, .SeqCst) } else {
+            let (_, won) = std.rt.atomic_cas_at<u64>(team + TM_HUNTING, 0, 1, .SeqCst, .Relaxed)
+            if !won { return }
+        }
+        while idle != 0 {
+            let bit = idle & (0 - idle)
+            let (now, mine) = std.rt.atomic_cas_at<u64>(team + TM_IDLE, idle, idle ^ bit, .SeqCst, .SeqCst)
+            if mine { fiber_kick(fiber_worker_at(team, bit)); return }
+            idle = now
+        }
+        if fiber_start_worker(team) { return }
+        let _ = std.rt.atomic_fetch_sub_at<u64>(team + TM_HUNTING, 1, .SeqCst)
+    }
+    if root != s { fiber_kick(root) }
+}
+
+/// The scheduler of the worker with the bit `bit` in [[TM_IDLE]]. The workers' bits are in the order of the
+/// table, whose places they never give back.
+@overflow(wrap)
+priv fn fiber_worker_at(team: u64, bit: u64) -> u64 {
+    for i in 0u64..std.rt.atomic_load_at<u64>(team + TM_COUNT, .Acquire) {
+        let s = fiber_sched_at(team, i)
+        if s != 0 && std.rt.atomic_load_at<u64>(s + FS_WORKER, .Relaxed) == bit { return s }
+    }
+    0
+}
+
+/// This thread has found something to do, so it no longer looks for jobs. When no other thread looks and jobs
+/// are left, another one should.
+@overflow(wrap)
+priv fn fiber_end_hunt(s: u64) {
+    if rt_load_u64(s, FS_HUNTS) == 0 { return }
+    rt_store_u64(s, FS_HUNTS, 0)
+    let team = fiber_team()
+    if std.rt.atomic_fetch_sub_at<u64>(team + TM_HUNTING, 1, .SeqCst) != 1 { return }
+    for i in 0u64..std.rt.atomic_load_at<u64>(team + TM_COUNT, .Acquire) {
+        let from = fiber_sched_at(team, i)
+        if from != 0 && std.rt.atomic_load_at<u64>(from + FS_JOBS, .SeqCst) != 0 { fiber_get_help(s, s); return }
+    }
+}
+
+/// Looks for a job in the other queues, and sleeps when there is none. Returns a job, or 0 when something else
+/// may have happened. `f` is the fiber that calls this.
+@overflow(wrap)
+priv fn fiber_idle(s: u64, f: u64) -> u64 {
+    let team = fiber_team()
+    let bit = rt_load_u64(s, FS_WORKER)
+    if bit != 0 && rt_load_u64(s, FS_HUNTS) == 0 {
+        rt_store_u64(s, FS_HUNTS, 1)
+        let _ = std.rt.atomic_fetch_add_at<u64>(team + TM_HUNTING, 1, .SeqCst)
+    }
+    let until = if rt_load_u64(s, FS_BUSY) != 0 { std.rt.monotonic_ns() + FIBER_HUNT_NS } else { 0 }
+    rt_store_u64(s, FS_BUSY, 0)
+    loop {
+        let j = fiber_steal(s)
+        if j != 0 { return j }
+        if std.rt.atomic_load_at<u64>(s + FS_MAIL, .Relaxed) != 0 { return 0 }
+        if until == 0 || std.rt.monotonic_ns() >= until { break }
+        for _ in 0u64..16 { spin_loop_hint() }
+    }
+    let watching = rt_load_u64(s, FS_WATCHING) > 0
+    let left = std.u64.MAX
+    if rt_load_u64(s, FS_TIMED) > 0 {
+        let at = fiber_timer_at(s, 1)
+        let now = std.rt.monotonic_ns()
+        if at <= now { return 0 }
+        left = at - now
+    }
+    let extra = bit != 0 && rt_load_u64(s, FS_LIVE) == 0 && rt_load_u64(s, FS_CHUNKS) != 0
+        && rt_load_u64(rt_load_u64(s, FS_CHUNKS), 0) != 0 && !fiber_stacks_away(s)
+    if extra { left = FIBER_KEEP_NS }
+    let how = if watching { SLEEP_IN_QUEUE } else if left != std.u64.MAX { SLEEP_WITH_LIMIT } else { SLEEP_UNTIL_WOKEN }
+    std.rt.atomic_store_at<u32>(s + FS_SLEEP, how, .SeqCst)
+    if bit != 0 {
+        rt_store_u64(s, FS_HUNTS, 0)
+        let _ = std.rt.atomic_fetch_or_at<u64>(team + TM_IDLE, bit, .SeqCst)
+        let _ = std.rt.atomic_fetch_sub_at<u64>(team + TM_HUNTING, 1, .SeqCst)
+    }
+    std.sync.fence(.SeqCst)
+    // A job or a woken fiber that came before this thread said it sleeps.
+    let j = fiber_steal(s)
+    let slept = j == 0 && std.rt.atomic_load_at<u64>(s + FS_MAIL, .SeqCst) == 0
+    if slept {
+        if how == SLEEP_UNTIL_WOKEN { fiber_check_stuck(team) }
+        if watching { fiber_look(s, left) }
+        else if left == std.u64.MAX { std.rt.park_u32_raw(s + FS_SLEEP, how) }
+        else { park_u32_timeout_raw(s + FS_SLEEP, how, left) }
+    }
+    let ended = std.rt.atomic_swap_at<u32>(s + FS_SLEEP, SLEEP_NO, .SeqCst) == SLEEP_ENDED
+    fiber_wake_monitor(team)
+    if bit != 0 {
+        // Whoever took the bit away counted this thread among those that look for jobs.
+        let idle = std.rt.atomic_load_at<u64>(team + TM_IDLE, .SeqCst)
+        loop {
+            if idle & bit == 0 { rt_store_u64(s, FS_HUNTS, 1); rt_store_u64(s, FS_BUSY, 1); break }
+            let (now, won) = std.rt.atomic_cas_at<u64>(team + TM_IDLE, idle, idle ^ bit, .SeqCst, .SeqCst)
+            if won { break }
+            idle = now
+        }
+        if extra && slept && !ended && f != s + FS_MAIN { fiber_switch(s, f, s + FS_MAIN); return FIBER_SWITCHED }
+        if extra && slept && !ended { fiber_unmap_extra(s) }
+    }
+    j
+}
+priv const FIBER_SWITCHED: u64 = 1
+
+/// Ends the program when all threads with fibers sleep until something wakes them, and fibers wait. It cannot
+/// tell when the program has threads of another kind, which could still wake them.
+@overflow(wrap)
+priv fn fiber_check_stuck(team: u64) {
+    if rt_load_u64(team, TM_ALONE) == 0 || std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire) != 0 { return }
+    let wakes = std.rt.atomic_load_at<u64>(team + TM_WAKES, .SeqCst)
+    if std.rt.atomic_load_at<u64>(team + TM_LENT, .SeqCst) != 0 { return }
+    let waiting = 0u64
+    for i in 0u64..std.rt.atomic_load_at<u64>(team + TM_COUNT, .Acquire) {
+        let s = fiber_sched_at(team, i)
+        if s == 0 { continue }
+        if std.rt.atomic_load_at<u32>(s + FS_SLEEP, .SeqCst) != SLEEP_UNTIL_WOKEN { return }
+        if std.rt.atomic_load_at<u64>(s + FS_MAIL, .SeqCst) != 0 || std.rt.atomic_load_at<u64>(s + FS_JOBS, .SeqCst) != 0 { return }
+        waiting = waiting + std.rt.atomic_load_at<u64>(s + FS_WAITING, .Relaxed)
+    }
+    if waiting == 0 || std.rt.atomic_load_at<u64>(team + TM_WAKES, .SeqCst) != wakes { return }
+    fiber_stop("every task is waiting, and nothing is left to wake one")
+}
+
+/// Starts a thread that runs jobs. It counts as looking for them.
+@overflow(wrap)
+priv fn fiber_start_worker(team: u64) -> bool {
+    fiber_lock(team + TM_LOCK)
+    let n = rt_load_u64(team, TM_WORKERS)
+    let room = n + 1 < rt_load_u64(team, TM_WIDTH)
+    if room { std.rt.atomic_store_at<u64>(team + TM_WORKERS, n + 1, .Relaxed) }
+    fiber_unlock(team + TM_LOCK)
+    if !room { return false }
+    if false { let _ = fiber_thread(0); () }
+    rt_latch_slow_free()
+    let s = fiber_sched_new(1 << n)
+    rt_store_u64(s, FS_HUNTS, 1)
+    rt_store_u64(s, FS_BUSY, 1)
+    fiber_start_thread(provide { FiberSys } { std.ffi.CFn.raw(FiberSys.thread()) }, s)
+    true
+}
+
+/// Starts a thread that calls the C function at `entry` with `arg`.
+priv fn fiber_start_thread(entry: u64, arg: u64) {
+    if !fiber_try_thread(entry, arg) { fiber_stop("the system starts no more threads") }
+}
+
+@overflow(wrap)
+priv fn fiber_try_thread(entry: u64, arg: u64) -> bool {
+    let storage = rt_alloc(THREAD_ATTR_BYTES)
+    if storage == 0 { fiber_stop("no memory for a thread") }
+    let ok = provide { ThreadAttrSys } {
+        let attr = thread_ptr(storage)
+        let ready = ThreadAttrSys.init(attr) == 0
+        let sized = ready && ThreadAttrSys.stack(attr, WORKER_STACK_BYTES) == 0 && ThreadAttrSys.guard(attr, WORKER_GUARD_BYTES) == 0
+        if sized && std.os.target_os() == 1u8 { let _ = ThreadAttrSys.set_qos_class(attr, MACOS_QOS_CLASS_USER_INITIATED, 0i32) }
+        let started = sized && pool_posix_create_and_commit(storage, entry, arg, 0, 0, 0)
+        if ready { ThreadAttrSys.destroy(attr) }
+        started
+    }
+    rt_free(storage)
+    ok
+}
+
+/// A worker thread. It never ends: with nothing to do, it sleeps in [[fiber_idle]].
+@c_fn("blood_rt_fiber_thread", signal_safe: true)
+@overflow(wrap)
+pub fn fiber_thread(s: u64) -> u64 {
+    fiber_thread_init()
+    tls_set(TLS_DET_SCHED, s)
+    fiber_be_watched(s)
+    while rt_load_u64(s, FS_MAGIC) == FIBER_MAGIC {
+        fiber_send_home(s)
+        fiber_unmap_extra(s)
+        fiber_run_next(s, s + FS_MAIN)
+    }
+    0
+}
+
+// Calls that stop their thread.
+
+@target(os: "linux", os: "macos")
+priv shareable extern service FiberLend {
+    /// Calls the hook of the scheduler. A C call turns `body` into an address and a context. `body` takes the
+    /// context as an argument, because one that does not can be called only on this thread.
+    @indirect fn lend(hook: u64, op: u64, s: u64, body: (std.ffi.Ctx) -> (), ctx: std.ffi.Ctx, a2: u64) -> u64;
+    @indirect fn run(code: u64, ctx: u64);
+}
+
+/// Runs `body`, which makes a system call that can stop its thread, and returns what it returns. On a fiber, a
+/// helper thread runs it, and only this fiber waits. `body` can use what it borrows, because the caller waits.
+/// Elsewhere this thread runs it, between [[enter_blocking]] and [[exit_blocking]]. A `body` that can fail
+/// returns a `Result`.
+pub fn blocking<R>(body: || -> R from {}) -> R {
+    let s = if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { 0 } else { fiber_sched() }
+    if s == 0 {
+        let tok = enter_blocking(.Syscall)
+        defer exit_blocking(tok)
+        return body()
+    }
+    let out: Option<R> = .None
+    fiber_lend_call(s, || { out = .Some(body()) })
+    loop {
+        let result = move out
+        out = .None
+        match move result {
+            .Some(value) => break value,
+            .None => fiber_stop("a helper thread did not run the call"),
+        }
+    }
+}
+
+priv fn fiber_lend_call(s: u64, body: () -> ()) {
+    let hook = rt_load_u64(s, DET_TLS_HOOK_FP)
+    let _ = provide { FiberLend } { FiberLend.lend(hook, FIBER_OP_LEND, s, { _ctx => body() }, std.ffi.Ctx.null(), 0) }
+}
+
+@interior_mut priv struct LentCall { code: u64, ctx: u64, next: u64, done: u64, s0: u64, s1: u64, s2: u64, s3: u64, s4: u64 }
+priv fn lent_call_addr(call: LentCall) -> u64 = @intrinsic("atomic_addr");
+
+/// The counts and limits that a helper takes over from the fiber, and gives back.
+priv fn lent_word(i: u64) -> u8 {
+    match i {
+        0 => STATE_HEAP_ALLOCS,
+        1 => STATE_HEAP_DEADLINE,
+        2 => STATE_HEAP_BYTES,
+        3 => STATE_BUFFER_COPIES,
+        _ => STATE_COPY_DEADLINE,
+    }
+}
+
+/// Gives the closure at `code` to a helper thread, and pauses the running fiber until it ends.
+@overflow(wrap)
+priv fn fiber_lend(s: u64, code: u64, ctx: u64) {
+    let team = fiber_team()
+    let call = LentCall { code, ctx, next: 0, done: 0, s0: 0, s1: 0, s2: 0, s3: 0, s4: 0 }
+    let c = lent_call_addr(call)
+    for i in 0u64..5 { rt_store_u64(c, LD_STATE + i * 8, rt_state_get(lent_word(i))) }
+    let _ = std.rt.atomic_fetch_add_at<u64>(team + TM_LENT, 1, .SeqCst)
+    fiber_lock(team + TM_HELP_LOCK)
+    let last = rt_load_u64(team, TM_HELP_LAST)
+    if last == 0 { rt_store_u64(team, TM_HELP_FIRST, c) } else { rt_store_u64(last, LD_NEXT, c) }
+    rt_store_u64(team, TM_HELP_LAST, c)
+    let queued = rt_load_u64(team, TM_HELP_QUEUED) + 1
+    rt_store_u64(team, TM_HELP_QUEUED, queued)
+    // Each helper without a call takes one of the calls that wait.
+    let helpers = rt_load_u64(team, TM_HELPERS)
+    let start = queued > rt_load_u64(team, TM_HELP_IDLE) && helpers < FIBER_HELPERS
+    if start { rt_store_u64(team, TM_HELPERS, helpers + 1) }
+    let _ = std.rt.atomic_fetch_add_at<u32>(team + TM_HELP_WORD, 1, .SeqCst)
+    fiber_unlock(team + TM_HELP_LOCK)
+    if start { fiber_start_helper(team) } else { std.rt.wake_one_u32_raw(team + TM_HELP_WORD) }
+    while std.rt.atomic_load_at<u32>(c + LD_DONE, .Acquire) == 0 { fiber_park(s, c + LD_DONE, 0, std.u64.MAX) }
+    for i in 0u64..5 { rt_state_set(lent_word(i), rt_load_u64(c, LD_STATE + i * 8)) }
+    let _ = std.u64.black_box(c)
+}
+
+/// Starts a helper. When the system refuses, the call waits for another one.
+@overflow(wrap)
+priv fn fiber_start_helper(team: u64) {
+    if false { let _ = fiber_helper(0); () }
+    rt_latch_slow_free()
+    if fiber_try_thread(provide { FiberSys } { std.ffi.CFn.raw(FiberSys.helper()) }, team) { return }
+    fiber_lock(team + TM_HELP_LOCK)
+    let left = rt_load_u64(team, TM_HELPERS) - 1
+    rt_store_u64(team, TM_HELPERS, left)
+    fiber_unlock(team + TM_HELP_LOCK)
+    if left == 0 { fiber_stop("the system starts no thread for a call that waits") }
+}
+
+/// The first call that waits for a helper, or 0. The caller holds the lock.
+@overflow(wrap)
+priv fn fiber_next_call(team: u64) -> u64 {
+    let c = rt_load_u64(team, TM_HELP_FIRST)
+    if c != 0 {
+        let next = rt_load_u64(c, LD_NEXT)
+        rt_store_u64(team, TM_HELP_FIRST, next)
+        if next == 0 { rt_store_u64(team, TM_HELP_LAST, 0) }
+        rt_store_u64(team, TM_HELP_QUEUED, rt_load_u64(team, TM_HELP_QUEUED) - 1)
+    }
+    c
+}
+
+priv fn fiber_run_lent(code: u64, ctx: u64) { provide { FiberLend } { FiberLend.run(code, ctx) } }
+
+/// A helper thread. It runs lent calls one after another and sleeps when there are none. It never ends.
+@c_fn("blood_rt_fiber_helper", signal_safe: true)
+@overflow(wrap)
+pub fn fiber_helper(team: u64) -> u64 {
+    fiber_thread_init()
+    let idle = false
+    while team != 0 {
+        fiber_lock(team + TM_HELP_LOCK)
+        let c = fiber_next_call(team)
+        let word = std.rt.atomic_load_at<u32>(team + TM_HELP_WORD, .SeqCst)
+        if idle != (c == 0) {
+            let count = rt_load_u64(team, TM_HELP_IDLE)
+            rt_store_u64(team, TM_HELP_IDLE, if idle { count - 1 } else { count + 1 })
+            idle = !idle
+        }
+        fiber_unlock(team + TM_HELP_LOCK)
+        if c == 0 { std.rt.park_u32_raw(team + TM_HELP_WORD, word); continue }
+        for i in 0u64..5 { rt_state_set(lent_word(i), rt_load_u64(c, LD_STATE + i * 8)) }
+        fiber_run_lent(rt_load_u64(c, LD_CODE), rt_load_u64(c, LD_CTX))
+        for i in 0u64..5 { rt_store_u64(c, LD_STATE + i * 8, rt_state_get(lent_word(i))) }
+        // From here on the fiber can continue and end, so `c` is used only as a key.
+        std.rt.atomic_store_at<u32>(c + LD_DONE, 1, .SeqCst)
+        let _ = fiber_wake(team, c + LD_DONE, 1, false)
+        let _ = std.rt.atomic_fetch_sub_at<u64>(team + TM_LENT, 1, .SeqCst)
+    }
+    0
+}
+
+// Time slices.
+
+/// Ends the running fiber's slice when others can use the thread. Compiled loops call this on a thread whose
+/// [[TLS_FIBER_DUE]] is not 0.
+@overflow(wrap)
+priv fn fiber_slice(s: u64) {
+    // A task that needs this lease spins for it, so the one that has it must go on.
+    if tls_get(FIBER_TLS_HOT) != 0 { return }
+    fiber_not_due()
+    let f = rt_load_u64(s, FS_CURRENT)
+    fiber_share(s)
+    fiber_push(s + FS_LATER, f)
+    std.rt.atomic_store_at<u64>(s + FS_HELD, rt_load_u64(s, FS_HELD) + 1, .Relaxed)
+    fiber_run_next(s, f)
+}
+
+/// Gives interrupted fibers to threads that sleep, one to each. These fibers paused in a loop of ordinary code, so
+/// they hold nothing that belongs to this thread. Compiled code has to look up the address of per-thread data again
+/// after a pause for this (`fiber_fresh_addresses` in the compiler), and only that compiler adds the checks that
+/// interrupt a fiber.
+@overflow(wrap)
+priv fn fiber_share(s: u64) {
+    let team = fiber_team()
+    while rt_load_u64(s, FS_LATER) != 0 {
+        let to = fiber_take_idle(team)
+        if to == 0 { return }
+        let f = rt_load_u64(s, FS_LATER)
+        fiber_remove(f)
+        std.rt.atomic_store_at<u64>(s + FS_HELD, rt_load_u64(s, FS_HELD) - 1, .Relaxed)
+        std.rt.atomic_store_at<u64>(s + FS_LIVE, rt_load_u64(s, FS_LIVE) - 1, .Relaxed)
+        if rt_load_u64(f, FB_HOME) == s { let _ = std.rt.atomic_fetch_add_at<u64>(s + FS_AWAY, 1, .Relaxed) }
+        rt_store_u64(f, FB_OWNER, to)
+        rt_store_u64(f, FB_MOVES, 1)
+        fiber_mail(to, f)
+    }
+}
+
+/// Takes the bit of a worker that sleeps, and counts it among those that look for jobs. Returns its scheduler, or 0.
+@overflow(wrap)
+priv fn fiber_take_idle(team: u64) -> u64 {
+    let idle = std.rt.atomic_load_at<u64>(team + TM_IDLE, .SeqCst)
+    if idle == 0 { return 0 }
+    let _ = std.rt.atomic_fetch_add_at<u64>(team + TM_HUNTING, 1, .SeqCst)
+    while idle != 0 {
+        let bit = idle & (0 - idle)
+        let (now, mine) = std.rt.atomic_cas_at<u64>(team + TM_IDLE, idle, idle ^ bit, .SeqCst, .SeqCst)
+        if mine { return fiber_worker_at(team, bit) }
+        idle = now
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u64>(team + TM_HUNTING, 1, .SeqCst)
+    0
+}
+
+/// Whether other threads still use stacks that `s` mapped. Takes back those that have come home.
+@overflow(wrap)
+priv fn fiber_stacks_away(s: u64) -> bool {
+    if std.rt.atomic_load_at<u64>(s + FS_AWAY, .Relaxed) == 0 { return false }
+    let f = std.rt.atomic_swap_at<u64>(s + FS_RETURNED, 0, .Acquire)
+    while f != 0 {
+        let next = rt_load_u64(f, FB_NEXT)
+        fiber_push(s + FS_FREE, f)
+        let _ = std.rt.atomic_fetch_sub_at<u64>(s + FS_AWAY, 1, .Relaxed)
+        f = next
+    }
+    std.rt.atomic_load_at<u64>(s + FS_AWAY, .Relaxed) != 0
+}
+
+/// Sends the stack in [[FS_ENDED]] home. Call it when this thread no longer runs on that stack.
+@overflow(wrap)
+priv fn fiber_send_home(s: u64) {
+    let f = rt_load_u64(s, FS_ENDED)
+    if f == 0 { return }
+    rt_store_u64(s, FS_ENDED, 0)
+    let list = rt_load_u64(f, FB_HOME) + FS_RETURNED
+    loop {
+        let head = std.rt.atomic_load_at<u64>(list, .Relaxed)
+        rt_store_u64(f, FB_NEXT, head)
+        let (_, won) = std.rt.atomic_cas_at<u64>(list, head, f, .Release, .Relaxed)
+        if won { return }
+    }
+}
+
+/// Another fiber runs from here on, so its slice starts now.
+@inline
+@overflow(wrap)
+priv fn fiber_new_turn(s: u64) {
+    std.rt.atomic_store_at<u64>(s + FS_CHANGES, rt_load_u64(s, FS_CHANGES) + 1, .Relaxed)
+    fiber_not_due()
+}
+
+/// Takes back what the monitor said about this thread.
+@inline
+@overflow(wrap)
+priv fn fiber_not_due() {
+    let at = rt_tls_addr<RtTls>() + TLS_FIBER_DUE
+    if std.rt.atomic_load_at<u64>(at, .Relaxed) != 0 && std.rt.atomic_swap_at<u64>(at, 0, .AcqRel) != 0 {
+        let _ = std.rt.atomic_fetch_sub_at<u64>(root_at(ROOT_FIBER_DUE), 1, .Relaxed)
+    }
+}
+
+/// Lets the monitor watch this thread, whose scheduler is `s`, and starts the monitor the first time.
+@overflow(wrap)
+priv fn fiber_be_watched(s: u64) {
+    let team = fiber_team()
+    fiber_lock(s + FS_DUE_LOCK)
+    rt_store_u64(s, FS_DUE_AT, rt_tls_addr<RtTls>() + TLS_FIBER_DUE)
+    fiber_unlock(s + FS_DUE_LOCK)
+    std.sync.fence(.SeqCst)
+    if std.rt.atomic_load_at<u32>(team + TM_MONITOR, .SeqCst) != 0 { fiber_wake_monitor(team); return }
+    let (_, won) = std.rt.atomic_cas_at<u32>(team + TM_MONITOR, 0, MONITOR_ON, .SeqCst, .Relaxed)
+    if !won { return }
+    if false { let _ = fiber_monitor(0); () }
+    rt_latch_slow_free()
+    fiber_start_thread(provide { FiberSys } { std.ffi.CFn.raw(FiberSys.monitor()) }, team)
+}
+
+/// This thread has something to do again. The monitor sleeps when all threads with fibers do.
+@overflow(wrap)
+priv fn fiber_wake_monitor(team: u64) {
+    if std.rt.atomic_load_at<u32>(team + TM_MONITOR, .SeqCst) != MONITOR_SLEEPS { return }
+    let (_, won) = std.rt.atomic_cas_at<u32>(team + TM_MONITOR, MONITOR_SLEEPS, MONITOR_ON, .SeqCst, .Relaxed)
+    if won { std.rt.wake_one_u32_raw(team + TM_MONITOR) }
+}
+
+/// The monitor thread: looks at the schedulers every `FIBER_SLICE_NS`. One that has not changed turns since the
+/// last look has run the same fiber all the time.
+@c_fn("blood_rt_fiber_monitor", signal_safe: true)
+@overflow(wrap)
+pub fn fiber_monitor(team: u64) -> u64 {
+    fiber_thread_init()
+    let quiet = 0u64
+    while team != 0 {
+        park_u32_timeout_raw(team + TM_MONITOR, MONITOR_ON, FIBER_SLICE_NS)
+        if fiber_monitor_look(team, true) { quiet = 0; continue }
+        quiet = quiet + 1
+        if quiet < FIBER_MONITOR_IDLE { continue }
+        quiet = 0
+        std.rt.atomic_store_at<u32>(team + TM_MONITOR, MONITOR_SLEEPS, .SeqCst)
+        std.sync.fence(.SeqCst)
+        // A thread that woke before it could see that the monitor sleeps.
+        if fiber_monitor_look(team, false) { std.rt.atomic_store_at<u32>(team + TM_MONITOR, MONITOR_ON, .SeqCst); continue }
+        while std.rt.atomic_load_at<u32>(team + TM_MONITOR, .SeqCst) == MONITOR_SLEEPS { std.rt.park_u32_raw(team + TM_MONITOR, MONITOR_SLEEPS) }
+    }
+    0
+}
+
+/// Whether a thread with fibers is awake. With `mark`, says so to those that are due for a change of turns.
+@overflow(wrap)
+priv fn fiber_monitor_look(team: u64, mark: bool) -> bool {
+    let awake = false
+    for i in 0u64..std.rt.atomic_load_at<u64>(team + TM_COUNT, .Acquire) {
+        let s = fiber_sched_at(team, i)
+        if s == 0 || std.rt.atomic_load_at<u32>(s + FS_SLEEP, .SeqCst) != SLEEP_NO { continue }
+        awake = true
+        if !mark { return true }
+        let changes = std.rt.atomic_load_at<u64>(s + FS_CHANGES, .Relaxed)
+        let seen = team + TM_SEEN + i * 8
+        if rt_load_u64(seen, 0) != changes { rt_store_u64(seen, 0, changes); continue }
+        fiber_lock(s + FS_DUE_LOCK)
+        let at = rt_load_u64(s, FS_DUE_AT)
+        if at != 0 && std.rt.atomic_load_at<u64>(at, .Relaxed) == 0 {
+            let _ = std.rt.atomic_fetch_add_at<u64>(root_at(ROOT_FIBER_DUE), 1, .Relaxed)
+            std.rt.atomic_store_at<u64>(at, 1, .Release)
+        }
+        fiber_unlock(s + FS_DUE_LOCK)
+    }
+    awake
+}
+
+priv fn fiber_thread_init() { provide { ThreadSys } { ThreadSys.thread_init() } }
+
+/// A job to start beside the fibers in `FS_LATER`, from this thread's queue or another one's, or 0.
+///
+/// A fiber stays on the thread that starts it while no other thread sleeps. A thread that started a job at the end
+/// of each time slice would soon have all of them, and the other threads none. So each start in a row makes the
+/// next one wait longer, and much longer while another thread has fewer fibers to run. A single thread need not
+/// wait.
+@overflow(wrap)
+priv fn fiber_extra_job(s: u64, turns: u64) -> u64 {
+    let team = fiber_team()
+    let count = std.rt.atomic_load_at<u64>(team + TM_COUNT, .Acquire)
+    if count < 2 { return fiber_own_job(s, turns) }
+    let own = std.rt.atomic_load_at<u64>(s + FS_JOBS, .Relaxed)
+    let held = rt_load_u64(s, FS_HELD)
+    let jobs = own
+    let is_even = true
+    for i in 0u64..count {
+        let o = fiber_sched_at(team, i)
+        if o == 0 || o == s { continue }
+        jobs += std.rt.atomic_load_at<u64>(o + FS_JOBS, .Relaxed)
+        if std.rt.atomic_load_at<u32>(o + FS_SLEEP, .Relaxed) == SLEEP_NO && std.rt.atomic_load_at<u64>(o + FS_HELD, .Relaxed) + 1 < held { is_even = false }
+    }
+    if jobs == 0 { return 0 }
+    let now = std.rt.monotonic_ns()
+    let eager = rt_load_u64(s, FS_EAGER)
+    let at = rt_load_u64(s, FS_START_AT)
+    if now < at || (!is_even && now < at + eager * FIBER_UNEVEN_NS) { return 0 }
+    let j = if own != 0 { fiber_own_job(s, turns) } else { 0 }
+    if j == 0 { j = fiber_steal(s) }
+    if j != 0 {
+        if eager < FIBER_EAGER_MOST { rt_store_u64(s, FS_EAGER, eager + 1) }
+        rt_store_u64(s, FS_START_AT, now + (eager + 1) * FIBER_START_NS)
+    }
+    j
+}
+
+/// Continues the next ready fiber or starts a job, and returns when something continues `f`, the one that calls
+/// this. `f` is already in the list it belongs in.
+@overflow(wrap)
+priv fn fiber_run_next(s: u64, f: u64) {
+    loop {
+        let turns = rt_load_u64(s, FS_TURNS) + 1
+        rt_store_u64(s, FS_TURNS, turns)
+        if std.rt.atomic_load_at<u64>(s + FS_MAIL, .Relaxed) != 0 { fiber_open_mail(s) }
+        let is_free = rt_load_u64(s, FS_READY) == 0
+        let watching = rt_load_u64(s, FS_WATCHING) > 0
+        let later = rt_load_u64(s, FS_LATER)
+        let has_more = !is_free || later != 0 || std.rt.atomic_load_at<u64>(s + FS_JOBS, .Relaxed) != 0
+        if watching && has_more && std.rt.monotonic_ns() - rt_load_u64(s, FS_LOOKED) >= FIBER_LOOK_NS {
+            fiber_look(s, 0)
+            fiber_expire(s)
+        } else if rt_load_u64(s, FS_TIMED) > 0 && (is_free || turns % FIBER_TURNS == 0) { fiber_expire(s) }
+        let next = rt_load_u64(s, FS_READY)
+        let j = 0u64
+        if later != 0 && turns % FIBER_TURNS == FIBER_TURNS / 2 { next = later }
+        else if next == 0 || turns % FIBER_TURNS == 0 { j = if later == 0 { fiber_own_job(s, turns) } else { fiber_extra_job(s, turns) } }
+        if next == 0 && j == 0 { next = later }
+        if next == 0 && j == 0 {
+            j = fiber_idle(s, f)
+            if j == FIBER_SWITCHED { return }
+            if j == 0 { continue }
+        }
+        if j != 0 { if later == 0 { rt_store_u64(s, FS_EAGER, 0); rt_store_u64(s, FS_START_AT, 0) }; next = fiber_start(s, f, j) } else {
+            if next == later { std.rt.atomic_store_at<u64>(s + FS_HELD, rt_load_u64(s, FS_HELD) - 1, .Relaxed) }
+            fiber_remove(next)
+        }
+        if rt_load_u64(s, FS_HUNTS) != 0 { fiber_end_hunt(s) }
+        fiber_new_turn(s)
+        if next != f { fiber_switch(s, f, next) } else if j != 0 { fiber_state_load(f) }
+        return
+    }
+}
+
+@overflow(wrap)
+priv fn fiber_switch(s: u64, from: u64, to: u64) {
+    fiber_state_save(from)
+    fiber_state_load(to)
+    rt_store_u64(s, FS_CURRENT, to)
+    let is_new = rt_load_u64(to, FB_NEW)
+    rt_store_u64(to, FB_NEW, 0)
+    let tsan = rt_load_u64(s, FS_TSAN)
+    if tsan != 0 { provide { FiberTsan } {
+        if from == s + FS_MAIN { rt_store_u64(from, FB_TSAN, FiberTsan.current(rt_load_u64(s, FS_TSAN_CURRENT))) }
+        if rt_load_u64(to, FB_TSAN) == 0 { rt_store_u64(to, FB_TSAN, FiberTsan.create(rt_load_u64(s, FS_TSAN_CREATE), 0)) }
+    } }
+    fiber_jump(from, to, is_new, tsan)
+}
+
+/// Saves the registers in `from` and continues `to`. `_setjmp` returns a second time when something continues
+/// `from`. Nothing may be used after that, and inlined into a longer function this could overwrite values that
+/// the function still needs.
+@inline(never)
+@overflow(wrap)
+priv fn fiber_jump(from: u64, to: u64, is_new: u64, tsan: u64) {
+    provide { FiberSys } {
+        if FiberSys.save(from + FB_REGISTERS) == 0 {
+            if tsan != 0 { provide { FiberTsan } { FiberTsan.switch_to(tsan, rt_load_u64(to, FB_TSAN), 0) } }
+            if is_new == 1 { let _ = FiberSys.setcontext(to + FB_CONTEXT) } else { FiberSys.restore(to + FB_REGISTERS, 1) }
+        }
+    }
+}
+
+/// Maps `FIBER_CHUNK` blocks, one more than needed to align the first, and adds them to the free ones.
+@overflow(wrap)
+priv fn fiber_map_blocks(s: u64) {
+    let bytes = (FIBER_CHUNK + 1) * FIBER_BLOCK
+    let at = provide { RtSys } { RtSys.mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) }
+    if at == MAP_FAILED { fiber_stop("no memory for more stacks") }
+    let first = at + FIBER_BLOCK - at % FIBER_BLOCK
+    for i in 0u64..FIBER_CHUNK {
+        let block = first + i * FIBER_BLOCK
+        if provide { RtSys } { RtSys.mprotect(block, FIBER_GUARD, 0) } != 0 { fiber_stop("no guard page for a stack") }
+        let f = block + FIBER_BLOCK - FIBER_RECORD
+        rt_store_u64(f, FB_NEW, 1)
+        rt_store_u64(f, FB_HOME, s)
+        fiber_push(s + FS_FREE, f)
+    }
+    // The first block's guard page is followed by its stack, whose lowest words remember the mapping.
+    let note = first + FIBER_GUARD
+    rt_store_u64(note, 0, rt_load_u64(s, FS_CHUNKS))
+    rt_store_u64(note, 8, at)
+    rt_store_u64(s, FS_CHUNKS, note)
+}
+
+/// Removes ThreadSanitizer's records of the fibers in one mapping.
+@overflow(wrap)
+priv fn fiber_forget(s: u64, note: u64) {
+    for i in 0u64..FIBER_CHUNK {
+        let known = rt_load_u64(note - FIBER_GUARD + (i + 1) * FIBER_BLOCK - FIBER_RECORD, FB_TSAN)
+        if known != 0 { provide { FiberTsan } { FiberTsan.destroy(rt_load_u64(s, FS_TSAN_DESTROY), known) } }
+    }
+}
+
+/// Gives job `j` to a fiber that has none, to `f` when that is one.
+@overflow(wrap)
+priv fn fiber_start(s: u64, f: u64, j: u64) -> u64 {
+    if rt_load_u64(s, FS_LIVE) + 2 >= FIBER_MAX { fiber_stop("too many tasks") }
+    if rt_load_u64(s, FS_FREE) == 0 { let _ = fiber_stacks_away(s) }
+    if rt_load_u64(s, FS_FREE) == 0 { fiber_map_blocks(s) }
+    let is_free = f != s + FS_MAIN && rt_load_u64(f, FB_JOB) == 0
+    let next = if is_free { f } else { rt_load_u64(s, FS_FREE) }
+    fiber_remove(next)
+    rt_store_u64(next, FB_JOB, j)
+    rt_store_u64(next, FB_OWNER, s)
+    fiber_state_init(next)
+    if rt_load_u64(next, FB_NEW) == 1 { fiber_prepare(next) }
+    std.rt.atomic_store_at<u64>(s + FS_LIVE, rt_load_u64(s, FS_LIVE) + 1, .Relaxed)
+    rt_store_u64(s, FS_BUSY, 1)
+    next
+}
+
+/// Makes a new block's fiber start in [[fiber_entry]]. This names only the top 4 KB of the stack, because
+/// `makecontext` clears what it is given. The fiber still uses all of it: a stack grows down.
+@overflow(wrap)
+priv fn fiber_prepare(f: u64) {
+    provide { FiberSys } {
+        let context = f + FB_CONTEXT
+        if FiberSys.getcontext(context) != 0 { fiber_stop("getcontext failed") }
+        rt_store_u64(context, 8, f - 4096)
+        rt_store_u64(context, 16, 4096)
+        rt_store_u64(context, 32, 0)
+        FiberSys.makecontext(context, FiberSys.entry(), 0)
+    }
+}
+
+/// Where a block's stack starts. It runs one job after another, and pauses in the list of free blocks between.
+@c_fn("blood_rt_fiber_entry", signal_safe: true)
+@overflow(wrap)
+pub fn fiber_entry() {
+    let f = rt_load_u64(tls_get(TLS_DET_SCHED), FS_CURRENT)
+    loop {
+        fiber_run_job(f)
+        // The job can end on another thread than the one that started it.
+        let s = tls_get(TLS_DET_SCHED)
+        if rt_load_u64(s, FS_MAGIC) != FIBER_MAGIC { break }
+        fiber_finish(s, f)
+        if rt_load_u64(f, FB_HOME) == s { fiber_run_next(s, f); continue }
+        // Only a worker gets fibers of other threads, and its own code waits in `fiber_thread` for the next one.
+        rt_store_u64(s, FS_ENDED, f)
+        fiber_switch(s, f, s + FS_MAIN)
+    }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service FiberJobCall { @indirect fn call(code: u64, env: u64); }
+
+/// Calls the job without the frame that `blood_rt_run_job` adds in a library build to catch its traps. Blood
+/// keeps those frames in one list per thread, which `std` cannot exchange, and jobs that take turns would take
+/// them off in the wrong order.
+@overflow(wrap)
+priv fn fiber_run_job(f: u64) {
+    let j = rt_load_u64(f, FB_JOB)
+    let env = if rt_load_u64(j, JB_PAY) == 0 { 0 } else { j + JB_ENV }
+    provide { FiberJobCall } { FiberJobCall.call(rt_load_u64(j, JB_CODE), env) }
+}
+
+@overflow(wrap)
+priv fn fiber_finish(s: u64, f: u64) {
+    let base = rt_state_get(STATE_ARENA_BASE)
+    if base != 0 {
+        arena_release()
+        rt_state_set(STATE_ARENA_BASE, 0u64)
+        rt_state_set(STATE_ARENA_WM, 0u64)
+        arena_block_free(base)
+    }
+    let j = rt_load_u64(f, FB_JOB)
+    let live = rt_load_u64(j, JB_LIVE)
+    let caught = rt_load_u64(j, JB_CAUGHT)
+    cell_free(j)
+    rt_store_u64(f, FB_JOB, 0)
+    std.rt.atomic_store_at<u64>(s + FS_LIVE, rt_load_u64(s, FS_LIVE) - 1, .Relaxed)
+    let _ = live_done(live)
+    std.sync.fence(.SeqCst)
+    let _ = fiber_wake(fiber_team(), live, std.u64.MAX, true)
+    if caught != 0 { let _ = std.rt.atomic_fetch_sub_at<u64>(fiber_caught(live), 1, .SeqCst) }
+    if rt_load_u64(f, FB_HOME) == s { fiber_push(s + FS_FREE, f) }
+}
+
+/// The count of unfinished jobs for `live` that a caught trap has to wait for. Different scopes can share one.
+@overflow(wrap)
+priv fn fiber_caught(live: u64) -> u64 { fiber_team() + TM_CAUGHT + (((live >> 3) * 0x9E3779B97F4A7C15) >> 48) % TEAM_CAUGHT * 8 }
+
+/// Whether a wait on `live` is over: when `cell` is not 0, that task's result is there, and otherwise no task
+/// is left.
+@overflow(wrap)
+priv fn fiber_join_done(live: u64, cell: u64) -> bool {
+    if cell != 0 { (std.rt.atomic_load_at<u64>(cell, .Acquire) & TASK_BOX_TERMINAL_MASK) != 0 }
+    else { (std.rt.atomic_load_at<u64>(live, .Acquire) & LIVE_COUNT) == 0 }
+}
+
+@overflow(wrap)
+priv fn fiber_join_on(s: u64, live: u64, cell: u64) {
+    let f = rt_load_u64(s, FS_CURRENT)
+    loop {
+        // The word before the result: a task that ends in between changes the word, and the pause ends at once.
+        let word = std.rt.atomic_load_at<u32>(live, .SeqCst)
+        if fiber_join_done(live, cell) { return }
+        rt_store_u64(f, FB_JOIN, if cell == 0 { FIBER_JOIN_ALL } else { cell })
+        fiber_park(s, live, word, std.u64.MAX)
+        rt_store_u64(f, FB_JOIN, 0)
+    }
+}
+
+@overflow(wrap)
+priv fn fiber_leave_on(s: u64) {
+    if rt_load_u64(s, FS_CURRENT) != s + FS_MAIN { return }
+    let scopes = rt_load_u64(s, FS_SCOPES) - 1
+    rt_store_u64(s, FS_SCOPES, scopes)
+    if scopes > 0 { return }
+    // A fiber can still run for a scope that was open before the scheduler started.
+    while rt_load_u64(s, FS_LIVE) > 0 || std.rt.atomic_load_at<u64>(s + FS_JOBS, .Relaxed) > 0 || fiber_stacks_away(s) {
+        fiber_pause_on(s, FIBER_FD_TAG | FIBER_NO_FD, 20000)
+    }
+    // The monitor must not write to this thread's flag any more: the thread can end.
+    fiber_lock(s + FS_DUE_LOCK)
+    rt_store_u64(s, FS_DUE_AT, 0)
+    fiber_unlock(s + FS_DUE_LOCK)
+    fiber_not_due()
+    tls_set(TLS_DET_SCHED, 0)
+    fiber_unmap_blocks(s, rt_load_u64(s, FS_CHUNKS))
+    rt_store_u64(s, FS_CHUNKS, 0)
+    rt_store_u64(s, FS_FREE, 0)
+    rt_store_u64(s, FS_FREE + 8, 0)
+    let team = fiber_team()
+    fiber_lock(team + TM_LOCK)
+    std.rt.atomic_store_at<u64>(team + TM_TABLE + rt_load_u64(s, FS_INDEX) * 8, 0, .Release)
+    rt_store_u64(s, FS_SPARE, rt_load_u64(team, TM_SPARE))
+    rt_store_u64(team, TM_SPARE, s)
+    fiber_unlock(team + TM_LOCK)
+}
+
+@overflow(wrap)
+priv fn fiber_unmap_blocks(s: u64, first: u64) {
+    let note = first
+    while note != 0 {
+        let next = rt_load_u64(note, 0)
+        if rt_load_u64(s, FS_TSAN) != 0 { fiber_forget(s, note) }
+        let _ = provide { RtSys } { RtSys.munmap(rt_load_u64(note, 8), (FIBER_CHUNK + 1) * FIBER_BLOCK) }
+        note = next
+    }
+}
+
+/// Gives back a worker's stacks except for one group. Call it on the thread's own stack.
+@overflow(wrap)
+priv fn fiber_unmap_extra(s: u64) {
+    let kept = rt_load_u64(s, FS_CHUNKS)
+    if kept == 0 || rt_load_u64(kept, 0) == 0 || rt_load_u64(s, FS_LIVE) != 0 || fiber_stacks_away(s) { return }
+    fiber_unmap_blocks(s, rt_load_u64(kept, 0))
+    rt_store_u64(kept, 0, 0)
+    rt_store_u64(s, FS_FREE, 0)
+    rt_store_u64(s, FS_FREE + 8, 0)
+    for i in 0u64..FIBER_CHUNK { fiber_push(s + FS_FREE, kept - FIBER_GUARD + (i + 1) * FIBER_BLOCK - FIBER_RECORD) }
+}

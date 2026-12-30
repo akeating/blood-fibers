@@ -1,0 +1,49 @@
+/// Ordinary Blood code: `fork`, `std.sync` and arenas, with no mention of fibers. `FiberTasks` or `PoolTasks`
+/// decides what runs it.
+namespace demo
+
+pub const ROUNDS: u64 = 3
+
+/// Starts `n` tasks. In each round a task fills some arena memory, waits for a number from one channel, takes
+/// more memory, waits again if its number is odd, and then checks both. So tasks open and close their arenas in
+/// many different orders. Returns how many rounds found their memory changed, and the sum of the numbers.
+pub fn waiters(n: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let numbers: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    let again: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    let all_started: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let started = std.sync.Atomic.new(0u64)
+    let wrong = std.sync.Atomic.new(0u64)
+    let sum = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0u64..n {
+            tasks.push(fork {
+                for round in 0u64..ROUNDS {
+                    provide { std.mem.Arena } {
+                        let size = 16 + (i * 7 + round * 5) % 50
+                        let tag = i * ROUNDS + round
+                        let xs = std.slice.new<u64>(size, tag)
+                        if started.fetch_add(1, .SeqCst) + 1 == n { let _ = all_started.try_send(1) }
+                        let got = try { numbers.recv()? } catch { _ => 0 }
+                        let _ = sum.fetch_add(got, .SeqCst)
+                        let more = std.slice.new<u64>(size, got)
+                        if got % 2 == 1 { let _ = try { again.recv()? } catch { _ => 0 } }
+                        let bad = false
+                        for k in 0u64..size { if xs[k] != tag || more[k] != got { bad = true } }
+                        if bad { let _ = wrong.fetch_add(1, .SeqCst) }
+                    }
+                }
+            })
+        }
+        let _ = try { all_started.recv()? } catch { _ => 0 }
+        for i in 0u64..n * ROUNDS {
+            let _ = numbers.try_send(i + 1)
+            let _ = again.try_send(1)
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move numbers)
+    std.sync.Channel.release(move again)
+    std.sync.Channel.release(move all_started)
+    (wrong.load(.SeqCst), sum.load(.SeqCst))
+}

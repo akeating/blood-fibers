@@ -1,0 +1,126 @@
+namespace fibers
+
+test "started calculations move to free threads" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let started = std.sync.Atomic.new(0u32)
+        let long = std.sync.Atomic.new(0u32)
+        let moved = std.sync.Atomic.new(0u32)
+        run_moving(4, 16) { _ =>
+            let first = Fib.thread()
+            let _ = started.fetch_add(1, .SeqCst)
+            while started.load(.SeqCst) < 16 { Fib.sleep_ms(1) }
+            // Everything there is to calculate begins on one thread.
+            if first == 0 && grind(5000) {
+                let _ = long.fetch_add(1, .SeqCst)
+                if Fib.thread() != first { let _ = moved.fetch_add(1, .SeqCst) }
+            }
+        }
+        assert long.load(.SeqCst) >= 2
+        assert moved.load(.SeqCst) >= 1
+        assert moved.load(.SeqCst) < long.load(.SeqCst)
+    }
+}
+
+test "fibers move only in run_moving" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let moved = std.sync.Atomic.new(0u32)
+        run_shared(4, 16) { _ =>
+            let first = Fib.thread()
+            Fib.hop()
+            if !grind(500) || Fib.thread() != first { let _ = moved.fetch_add(1, .SeqCst) }
+        }
+        assert moved.load(.SeqCst) == 0
+    }
+}
+
+test "strings, vectors and errors survive a move" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let wrong = std.sync.Atomic.new(0u64)
+        run_moving(7, 24) { i =>
+            let bad = heap(i.to_u64(), 2) + errors_after(i.to_u64(), 2) + errors_before(i.to_u64(), 2) + big_errors(i.to_u64(), 2)
+            let _ = wrong.fetch_add(bad, .SeqCst)
+        }
+        assert wrong.load(.SeqCst) == 0
+    }
+}
+
+test "channels, locks and sleeps work after a move" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let ch = Channel.new<u64>(2)
+        let total = Mutex.new(0u64)
+        let senders = std.sync.Atomic.new(20u32)
+        run_moving(4, 24) { i =>
+            if i < 4 {
+                while true {
+                    let item = try { ch.recv()? } catch { std.sync.ChannelClosed => return }
+                    // Takes the lock on one thread and gives it back on another.
+                    total.with { mut t => { let old = t; Fib.hop(); t = old + item } }
+                }
+            } else {
+                for n in 0u64..50 { Fib.hop(); if n % 10 == 0 { Fib.sleep_ms(1) }; let _ = ch.send(n) }
+                if senders.fetch_sub(1, .SeqCst) == 1 { ch.close() }
+            }
+        }
+        assert Mutex.into_inner(move total) == 24500
+        Channel.release_with(move ch, drop_number)
+    }
+}
+
+test "a connection goes on after its fiber moved" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let good = std.sync.Atomic.new(0u32)
+        if open() is .Some(l) {
+            let port = port_of(l)
+            run_moving(3, 2) { i =>
+                if i == 0 {
+                    if (try { l.accept()? } catch { std.os.Errno { .. } => Option<Socket>.None }) is .Some(s) { hop_and_echo(s); Socket.release(move s) }
+                }
+                else if dial(port) is .Some(s) {
+                    for n in 1u8..=100 { Fib.hop(); if swap(s, n) == n { let _ = good.fetch_add(1, .SeqCst) } }
+                    Socket.abort(move s)
+                }
+            }
+            Listener.release(move l)
+        }
+        assert good.load(.SeqCst) == 100
+    }
+}
+
+fn hop_and_echo(s: Socket) needs { Fib } {
+    let b: Vec<u8> = [0]
+    try {
+        while s.read(mut b)? == 1 { Fib.hop(); s.write(b)? }
+    } catch { std.os.Errno { .. } => {} }
+}
+
+fn swap(s: Socket, byte: u8) -> u8 needs { Fib } {
+    let b: Vec<u8> = [byte]
+    try { s.write(b)?; b[0] = 0; Fib.hop(); let _ = s.read_within(mut b, 5000)?; b[0] } catch { std.os.Errno { .. } => 0u8 }
+}
+
+test "a sleeping thread wakes for a started calculation, and the fiber then stays there" {
+    provide { Fib, std.tasks.PoolTasks } {
+        let stayed = std.sync.Atomic.new(0u32)
+        for _ in 0..20 {
+            let moved = std.sync.Atomic.new(false)
+            let ch = Channel.new<u64>(1)
+            run_moving(2, 2) { _ =>
+                // Both go to thread 0. Thread 1 then has nothing to do and falls asleep.
+                if Fib.thread() == 1 { Fib.hop() }
+                Fib.sleep_ms(5)
+                // Ends only once one of the two has moved to thread 1.
+                while !moved.load(.SeqCst) {
+                    Fib.pause_if_due()
+                    if Fib.thread() == 1 { moved.store(true, .SeqCst) }
+                }
+                if Fib.thread() == 1 {
+                    // Thread 0 wakes it, and must send it back to where it is now.
+                    let got = ch.recv() ?? 0
+                    if got == 7 && Fib.thread() == 1 { let _ = stayed.fetch_add(1, .SeqCst) }
+                } else { Fib.sleep_ms(2); let _ = ch.send(7) }
+            }
+            Channel.release_with(move ch, drop_number)
+        }
+        assert stayed.load(.SeqCst) == 20
+    }
+}
