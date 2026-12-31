@@ -12,16 +12,26 @@ once without holding a thread each, and when does a program need that?
 
 ## What we found
 
-Released Blood runs about 254 tasks at once on the test Mac, and a waiting task counts. In this test, half of the requests
-wait 20 seconds for a slow service. The table shows the typical time of the other pages:
+**With fibers, one slow service no longer holds up the rest of a web application, and its handlers stay ordinary code.**
 
-| Requests a second | Released Blood | Released Blood, split code | Modified Blood |
-|---|---|---|---|
-| 20 | 1.9 s | 13 ms | 14 ms |
-| 40 | 32 s | 14 ms | 14 ms |
+In this test, 40 requests arrive each second, and half of them wait 20 seconds for a slow service. Both columns run the
+same application code:
 
-"Split code" starts a call, ends its task, and goes on when the reply arrives. It took about 240 more lines. So released Blood
-can do this too, and what the modified version adds is simpler code. Ordinary services with short waits need neither.
+| | Released Blood | With fibers |
+|---|---|---|
+| Typical time for pages that don't use the slow service | 32 s | 14 ms |
+| Requests answered | 78% | 100% |
+| System threads | 193 | 14 |
+| Memory | 40 MB | 126 MB |
+
+On released Blood, each waiting request holds one of the web server's 190 workers. Once all are waiting, every other page
+waits too. A waiting fiber holds about 17 KB and no thread. At 200 requests a second, about 2,000 waited at once and other
+pages still took 14 ms.
+
+**You may not need fibers.** Released Blood was as fast when we rewrote the slow call so that no task waits, but that took
+about 240 lines instead of 9. Services with short waits need neither.
+
+**Actors don't need them either, unless many wait at once.** On released Blood, a million silent actors take about 135 MB.
 
 [SUMMARY.md](SUMMARY.md) has the results and recommendations, and [docs/FINDINGS.md](docs/FINDINGS.md) the methods and details.
 

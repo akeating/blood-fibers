@@ -2,14 +2,15 @@
 
 30 December 2026
 
-We built a modified version of the Blood programming language in which a task that waits does not hold a system thread.
-It helps when more than about 250 tasks (190 web requests) would wait at once partway through their work, for example for
-a slow service. In our tests, the slow service then delayed only the requests that used it, even at 20 requests a second.
+**We built a modified version of the Blood programming language in which ordinary code, and libraries that wait, work in
+large numbers.** A task that waits does not hold a system thread. This helps when more than about 250 tasks (190 web
+requests) would wait at once partway through their work, for example for a slow service. In our tests, the slow service
+then delayed only the requests that used it. In standard Blood it delayed the others too, even at 20 requests a second.
 
 Standard Blood can do the same if the program is written so that no task waits. We tested this for slow calls, for 10,000
-chat clients and for a million actors with quick messages. It responded about as fast with less memory, but takes more code. **What the modified
-version adds is therefore simplicity: ordinary code, and libraries that wait, work in large numbers.** It is a research
-prototype, based on release 0.0.25, and is not ready for production.
+chat clients and for a million actors with quick messages. It responded about as fast with less memory, but takes more
+code. What the modified version adds is therefore simplicity. It is a research prototype, based on release 0.0.25, and is
+not ready for production.
 
 ## The problem
 
